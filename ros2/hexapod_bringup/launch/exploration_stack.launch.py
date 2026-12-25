@@ -503,8 +503,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_map_timeout_sec',
-            default_value='60.0',
-            description='Maximum age of /map before global replanning is considered stale. Stale maps pause replanning but should not suppress active frontiers.',
+            default_value='5.0',
+            description='Maximum map age before frontier motion stops or explicitly enabled reactive fallback takes over.',
         ),
         DeclareLaunchArgument(
             'explorer_scan_timeout_sec',
@@ -683,7 +683,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_max_projection_attempts_per_frontier',
-            default_value='50',
+            default_value='12',
             description='Maximum known-free viewpoint candidates to try for each frontier cluster.',
         ),
         DeclareLaunchArgument(

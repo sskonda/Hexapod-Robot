@@ -129,7 +129,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('map_frame', 'map')
         self.declare_parameter('cmd_vel_rate_hz', 10.0)
         self.declare_parameter('scan_timeout_sec', 0.75)
-        self.declare_parameter('map_timeout_sec', 2.5)
+        self.declare_parameter('map_timeout_sec', 5.0)
         self.declare_parameter('enabled', True)
         self.declare_parameter('exploration_mode', 'frontier')
         self.declare_parameter('search_strategy', 'dijkstra')
@@ -185,7 +185,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('min_frontier_cluster_size', 5)
         self.declare_parameter('frontier_goal_projection_radius_m', 0.90)
         self.declare_parameter('frontier_standoff_distance_m', 0.40)
-        self.declare_parameter('max_projection_attempts_per_frontier', 50)
+        self.declare_parameter('max_projection_attempts_per_frontier', 12)
         self.declare_parameter('unknown_visibility_radius_m', 1.20)
         self.declare_parameter('unknown_visibility_min_cells', 1)
         self.declare_parameter('visited_radius_m', 0.25)
@@ -984,12 +984,15 @@ class LidarOpenSpaceExplorer(Node):
         self.latest_scan_time = self.get_clock().now()
 
     def map_callback(self, msg: OccupancyGrid):
-        self.planner_cache = None
         if not self.valid_grid(msg) or msg.header.frame_id != self.map_frame:
+            self.planner_cache = None
             self.latest_map = None
             self.clear_current_frontier()
             self.clear_home_target()
             return
+        if (self.latest_map is None or msg.data != self.latest_map.data
+                or self.map_geometry_signature(msg) != self.map_geometry_signature(self.latest_map)):
+            self.planner_cache = None
         self.latest_map = msg
         self.latest_map_time = self.get_clock().now()
         if self.ensure_visited_grid(msg):
@@ -1118,6 +1121,10 @@ class LidarOpenSpaceExplorer(Node):
             self.publish_motion(cmd)
             return
 
+        if self.exploration_mode == 'frontier' and not self.reactive_fallback and not self.map_is_fresh():
+            self.publish_motion(cmd)
+            return
+
         wall_escape_cmd = self.wall_escape_command()
         if wall_escape_cmd is not None:
             self.reset_frontier_progress()
@@ -1140,6 +1147,13 @@ class LidarOpenSpaceExplorer(Node):
                 return
 
         self.publish_motion(self.reactive_fallback_command() if self.reactive_fallback or self.exploration_mode == 'reactive' else cmd)
+
+    def map_is_fresh(self):
+        if self.latest_map is None or self.latest_map_time is None:
+            return False
+        now = self.get_clock().now()
+        return all(0 <= (now - stamp).nanoseconds * 1e-9 <= self.map_timeout_sec
+                   for stamp in (self.latest_map_time, Time.from_msg(self.latest_map.header.stamp)))
 
     def publish_motion(self, cmd):
         if (not all(math.isfinite(v) for v in (cmd.linear.x, cmd.linear.y, cmd.angular.z))
@@ -1423,7 +1437,7 @@ class LidarOpenSpaceExplorer(Node):
 
         map_age_sec = max((self.get_clock().now() - self.latest_map_time).nanoseconds,
                           (self.get_clock().now() - Time.from_msg(self.latest_map.header.stamp)).nanoseconds) * 1e-9
-        if map_age_sec > self.map_timeout_sec:
+        if not self.map_is_fresh():
             self.get_logger().warn(
                 f'RETURN_HOME map timeout ({map_age_sec:.2f}s old); stopping.',
                 throttle_duration_sec=2.0,
@@ -1685,7 +1699,7 @@ class LidarOpenSpaceExplorer(Node):
 
         map_age_sec = max((self.get_clock().now() - self.latest_map_time).nanoseconds,
                           (self.get_clock().now() - Time.from_msg(self.latest_map.header.stamp)).nanoseconds) * 1e-9
-        if map_age_sec > self.map_timeout_sec:
+        if not self.map_is_fresh():
             self.get_logger().warn(
                 f'Map timeout ({map_age_sec:.2f}s old). Using scan-reactive fallback.',
                 throttle_duration_sec=2.0,
@@ -2965,7 +2979,7 @@ class LidarOpenSpaceExplorer(Node):
         for component in self.connected_frontier_components(grid, planner):
             if self.frontier_is_suppressed(*self.component_center_world(grid, component)):
                 continue
-            goal, _ = self.project_frontier_component_to_goal(grid, planner, component, reachable, costs)
+            goal, _ = self.project_frontier_component_to_goal(grid, planner, component, reachable, costs, pose[:2])
             if goal is not None:
                 candidates.append((goal.score, goal.index, tuple(component), goal.unknown_visible_cells))
         # Fall back to unvisited reachable free cells, not a previously failed area.
@@ -2978,6 +2992,8 @@ class LidarOpenSpaceExplorer(Node):
                 continue
             x, y = index % planner.width, index // planner.width
             world = self.grid_to_world(grid, x, y)
+            if math.dist(world, pose[:2]) <= self.frontier_goal_tolerance_m:
+                continue
             path = self.reconstruct_world_path(grid, parent, start, index)
             if not path or self.frontier_is_suppressed(*world) or self.frontier_path_is_suppressed(path) or self.frontier_path_recently_tried(path):
                 continue
@@ -3120,95 +3136,46 @@ class LidarOpenSpaceExplorer(Node):
                 self.add_rejected_frontier_debug(grid, component, 'tiny_frontier')
         return components
 
-    def project_frontier_component_to_goal(
-        self,
-        grid: OccupancyGrid,
-        planner: PlannerGrid,
-        component: list[int],
-        reachable: bytearray,
-        path_cost_cells: list[float],
-    ):
-        width = planner.width
-        projection_cells = max(
-            1,
-            int(math.ceil(self.frontier_goal_projection_radius_m / planner.resolution)),
-        )
-        standoff_cells = max(
-            0.0,
-            self.frontier_standoff_distance_m / planner.resolution,
-        )
+    def project_frontier_component_to_goal(self, grid, planner, component, reachable, costs, robot_xy):
+        width, res = planner.width, planner.resolution
+        radius = max(1, math.ceil(self.frontier_goal_projection_radius_m / res))
+        standoff = self.frontier_standoff_distance_m / res
         candidate_distances = {}
-        for frontier_index in component:
-            fx = frontier_index % width
-            fy = frontier_index // width
-            for dy in range(-projection_cells, projection_cells + 1):
-                for dx in range(-projection_cells, projection_cells + 1):
-                    distance_cells = math.hypot(dx, dy)
-                    if distance_cells > projection_cells:
+        for frontier in component:
+            fx, fy = frontier % width, frontier // width
+            for dy in range(-radius, radius + 1):
+                for dx in range(-radius, radius + 1):
+                    distance = math.hypot(dx, dy)
+                    x, y = fx + dx, fy + dy
+                    if distance > radius or not (0 <= x < width and 0 <= y < planner.height):
                         continue
-                    nx = fx + dx
-                    ny = fy + dy
-                    if not (0 <= nx < planner.width and 0 <= ny < planner.height):
-                        continue
-                    index = self.grid_index(nx, ny, width)
-                    if not planner.goal_safe[index]:
-                        continue
-                    candidate_distances[index] = min(
-                        candidate_distances.get(index, math.inf),
-                        distance_cells,
-                    )
+                    i = self.grid_index(x, y, width)
+                    if planner.goal_safe[i] and reachable[i]:
+                        candidate_distances[i] = min(candidate_distances.get(i, math.inf), distance)
 
-        if not candidate_distances:
-            return None, 'rejected: no safe projected viewpoint'
-
-        candidates = []
-        min_standoff_cells = max(1.0, standoff_cells * 0.25)
-        for index, distance_to_frontier_cells in candidate_distances.items():
-            if distance_to_frontier_cells < min_standoff_cells:
+        shortlist = []
+        for i, distance in candidate_distances.items():
+            if distance < max(1.0, standoff * .25) or self.visited_cells[i]:
                 continue
-            parent_index = self.reachable_goal_parent(index, planner, reachable)
-            if parent_index < 0:
+            world = self.grid_to_world(grid, i % width, i // width)
+            if (math.dist(world, robot_xy) <= self.frontier_goal_tolerance_m + res
+                    or self.frontier_is_suppressed(*world)):
                 continue
-            effective_cost = path_cost_cells[index]
-            if not math.isfinite(effective_cost):
-                effective_cost = path_cost_cells[parent_index] + self.grid_step_cost(
-                    parent_index,
-                    index,
-                    width,
-                )
-            if not math.isfinite(effective_cost):
+            score = (2.0 * min(planner.clearance_m[i], 1.0) - .5*costs[i]*res
+                     - 2.0*abs(distance-standoff)*res)
+            shortlist.append((score, i, distance))
+
+        best = None
+        # Rank cheap geometry first; only raycast a bounded number of candidates.
+        for score, i, distance in heapq.nlargest(self.max_projection_attempts_per_frontier, shortlist):
+            visible = self.count_visible_unknown_cells(grid, planner, i)
+            if visible < self.unknown_visibility_min_cells:
                 continue
-            unknown_visible = self.count_visible_unknown_cells(grid, planner, index)
-            if unknown_visible < self.unknown_visibility_min_cells:
-                continue
-            standoff_penalty = abs(distance_to_frontier_cells - standoff_cells)
-            path_length_m = effective_cost * planner.resolution
-            score = (
-                0.18 * min(unknown_visible, 80)
-                + 2.0 * min(planner.clearance_m[index], 1.0)
-                - 0.50 * path_length_m
-                - 0.25 * standoff_penalty * planner.resolution
-            )
-            candidates.append(
-                ViewpointCandidate(
-                    index=index,
-                    parent_index=parent_index,
-                    distance_to_frontier_cells=distance_to_frontier_cells,
-                    path_length_m=path_length_m,
-                    clearance_m=planner.clearance_m[index],
-                    unknown_visible_cells=unknown_visible,
-                    score=score,
-                )
-            )
-
-        if not candidates:
-            return None, 'rejected: no path or low information gain'
-
-        candidates.sort(key=lambda item: item.score, reverse=True)
-        for candidate in candidates[: self.max_projection_attempts_per_frontier]:
-            return candidate, 'ok'
-
-        return None, 'rejected: projection attempts exhausted'
+            score += .18 * min(visible, 80)
+            if best is None or score > best.score:
+                best = ViewpointCandidate(i, i, distance, costs[i]*res,
+                                          planner.clearance_m[i], visible, score)
+        return (best, 'ok') if best is not None else (None, 'rejected: no new visible viewpoint')
 
     def reachable_goal_parent(self, index, planner, reachable):
         return index if reachable[index] and planner.path_safe[index] else -1
@@ -3240,6 +3207,8 @@ class LidarOpenSpaceExplorer(Node):
                     continue
                 if self.line_of_sight_to_unknown(grid, ox, oy, x_value, y_value):
                     visible += 1
+                    if visible >= max(80, self.unknown_visibility_min_cells):
+                        return visible
         return visible
 
     def line_of_sight_to_unknown(

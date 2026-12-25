@@ -190,7 +190,13 @@ class ServoDriver(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    import signal
+    from rclpy.signals import SignalHandlerOptions
+
+    # Close PWM/GPIO before shutting down the ROS context; avoid concurrent
+    # context teardown by rclpy's deferred signal handler.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = ServoDriver()
     try:
         rclpy.spin(node)
@@ -198,8 +204,7 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

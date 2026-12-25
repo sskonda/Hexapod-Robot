@@ -354,7 +354,7 @@ def test_dijkstra_and_rotated_map(modules):
                 assert costs[i] > costs[parents[i]]
 
 
-def test_frontier_suppression_and_map_updates(modules):
+def test_frontier_suppression_and_map_updates(modules, monkeypatch):
     node=modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
     node.tf_buffer.pose=(1.0,1.0,0.)
     g=grid(60,60)
@@ -362,8 +362,16 @@ def test_frontier_suppression_and_map_updates(modules):
         for x in range(40,60):
             g.data[y*60+x]=-1
     node.map_callback(g)
+    original = node.count_visible_unknown_cells
+    calls = []
+    def count(*args):
+        calls.append(args[-1])
+        return original(*args)
+    monkeypatch.setattr(node, 'count_visible_unknown_cells', count)
     target=node.find_frontier_target()
     assert target is not None
+    assert math.dist((target.x_m, target.y_m), node.tf_buffer.pose[:2]) > node.frontier_goal_tolerance_m
+    assert 0 < len(calls) <= node.max_projection_attempts_per_frontier
     node.add_suppressed_frontier_area(target.x_m,target.y_m,node.now_sec()+60,'test')
     next_target=node.find_frontier_target()
     assert next_target is None or not node.frontier_is_suppressed(next_target.x_m,next_target.y_m)
