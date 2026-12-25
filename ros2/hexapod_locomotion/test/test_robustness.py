@@ -847,3 +847,36 @@ def test_invalid_command_does_not_trigger_recovery(modules,monkeypatch):
     for _ in range(20):
         assert not node.cmd_is_nonzero(step())
     assert node.recovery is None and not node.navigation_fault
+
+
+def test_velocity_acceleration_limit_preserves_immediate_hazard_stop(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    previous = (0.,0.,0.)
+    for desired in [twist(.018)]*12 + [twist(y=.012,z=.04)]*12 + [twist(-.018,z=-.04)]*12:
+        node.ns += 100_000_000
+        node.scan_callback(scan(node.ns))
+        node.publish_motion(desired)
+        cmd = node.cmd_pub.messages[-1]
+        actual = (cmd.linear.x,cmd.linear.y,cmd.angular.z)
+        assert math.dist(previous[:2],actual[:2]) <= .0025+1e-9
+        assert abs(previous[2]-actual[2]) <= .012+1e-9
+        previous = actual
+    assert actual[0] < -.015 and actual[2] < -.03
+    # Hazard stopping takes precedence over acceleration/deceleration smoothing.
+    node.ns += 100_000_000
+    node.scan_callback(scan(node.ns,[.25]*360))
+    node.publish_motion(twist(-.018))
+    assert not node.cmd_is_nonzero(node.cmd_pub.messages[-1]) and node.navigation_fault
+
+
+def test_smoothing_does_not_keep_old_velocity_after_stop(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.scan_callback(scan(node.ns))
+    node.publish_motion(twist(.018))
+    assert node.cmd_is_nonzero(node.cmd_pub.messages[-1])
+    node.publish_motion(twist())
+    assert not node.cmd_is_nonzero(node.cmd_pub.messages[-1])
+    node.ns += 100_000_000
+    node.scan_callback(scan(node.ns))
+    node.publish_motion(twist(-.018))
+    assert node.cmd_pub.messages[-1].linear.x == pytest.approx(-.0025)

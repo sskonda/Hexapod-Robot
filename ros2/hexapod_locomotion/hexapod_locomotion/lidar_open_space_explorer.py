@@ -146,6 +146,8 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('min_speed_mps', 0.008)
         self.declare_parameter('max_lateral_speed_mps', 0.012)
         self.declare_parameter('max_turn_rate_rad_s', 0.040)
+        self.declare_parameter('max_linear_accel_mps2', 0.025)
+        self.declare_parameter('max_turn_accel_rad_s2', 0.12)
         self.declare_parameter('turn_gain', 0.30)
         self.declare_parameter('crab_motion', True)
 
@@ -295,10 +297,14 @@ class LidarOpenSpaceExplorer(Node):
         self.recovery = self.recovery_anchor = self.recovery_direction = None
         self.recovery_attempts = 0
         self.navigation_heading = None
+        self.last_velocity = (0.,0.,0.)
+        self.last_velocity_time = None
         self.scan_pose = None
         self.require_scan_pose_feedback = as_bool(self.get_parameter('require_scan_pose_feedback').value)
 
         self._load_parameters()
+        self.max_linear_accel_mps2 = max(.001,float(self.get_parameter('max_linear_accel_mps2').value))
+        self.max_turn_accel_rad_s2 = max(.001,float(self.get_parameter('max_turn_accel_rad_s2').value))
 
         self.cmd_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
         self.marker_pub = self.create_publisher(MarkerArray, self.target_marker_topic, 10)
@@ -1386,13 +1392,43 @@ class LidarOpenSpaceExplorer(Node):
         else:
             self.publish_motion(cmd, recovering=True)
             return
-        self.cmd_pub.publish(Twist())
+        self.send_motion(Twist())
+
+    def send_motion(self, cmd):
+        self.last_velocity = (cmd.linear.x,cmd.linear.y,cmd.angular.z)
+        self.last_velocity_time = self.now_sec()
+        self.cmd_pub.publish(cmd)
+
+    def smooth_motion(self, cmd, pose, points, recovering):
+        if not self.cmd_is_nonzero(cmd):
+            return cmd  # Hazard stops, mission completion and disabled motion are immediate.
+        now = self.now_sec()
+        dt = (1/self.cmd_vel_rate_hz if self.last_velocity_time is None else
+              clamp(now-self.last_velocity_time,0,1.0))
+        vx,vy,wz = self.last_velocity
+        dx,dy = cmd.linear.x-vx,cmd.linear.y-vy
+        change = math.hypot(dx,dy)
+        ratio = min(1,self.max_linear_accel_mps2*dt/change) if change else 1
+        smooth = Twist()
+        smooth.linear.x,smooth.linear.y = vx+ratio*dx,vy+ratio*dy
+        bound = self.max_turn_accel_rad_s2*dt
+        smooth.angular.z = wz+clamp(cmd.angular.z-wz,-bound,bound)
+        if not self.safe_motion(smooth,points,retreat=recovering):
+            return Twist()
+        if pose is not None and self.exploration_mode == 'frontier' and not recovering:
+            c,s = math.cos(pose[2]),math.sin(pose[2])
+            x,y = smooth.linear.x,smooth.linear.y
+            lookahead = max(dt,1/self.cmd_vel_rate_hz)
+            endpoint = (pose[0]+(c*x-s*y)*lookahead,pose[1]+(s*x+c*y)*lookahead)
+            if not self.path_segment_safe(endpoint):
+                return Twist()
+        return smooth
 
     def publish_motion(self, cmd, recovering=False):
         if not self.valid_motion_command(cmd):
             self.motion_sample = self.progress_xy = self.blocked_since = None
             self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
-            self.cmd_pub.publish(Twist())
+            self.send_motion(Twist())
             return
         points = self.scan_points()
         pose = self.robot_pose_in_map() if self.map_is_fresh() else None
@@ -1404,7 +1440,8 @@ class LidarOpenSpaceExplorer(Node):
                 self.navigation_heading = pose[2]
             error = normalize_angle(self.navigation_heading-pose[2])
             if abs(error) > .02:
-                cmd.angular.z = clamp(self.turn_gain*error,-self.max_turn_rate_rad_s,self.max_turn_rate_rad_s)
+                correction = math.copysign(abs(error)-.02,error)
+                cmd.angular.z = clamp(self.turn_gain*correction,-self.max_turn_rate_rad_s,self.max_turn_rate_rad_s)
                 heading_corrected = True
                 if abs(error) > .35:
                     cmd.linear.x = cmd.linear.y = 0.0  # Reorient before more translation.
@@ -1426,6 +1463,9 @@ class LidarOpenSpaceExplorer(Node):
             cmd = Twist()
             if self.qr_spin_active:
                 self.abort_qr_spin()
+        if self.cmd_is_nonzero(cmd):
+            cmd = self.smooth_motion(cmd,pose,points,recovering)
+            blocked = blocked or not self.cmd_is_nonzero(cmd)
         if not self.navigation_fault and self.enabled and feedback is not None and points is not None and not self.qr_spin_active:
             status = self.motion_status(feedback,cmd)
             if status == 'pose jump':
@@ -1454,7 +1494,7 @@ class LidarOpenSpaceExplorer(Node):
         else:
             self.motion_sample = self.progress_xy = self.blocked_since = None
             self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
-        self.cmd_pub.publish(cmd)
+        self.send_motion(cmd)
 
     def reactive_fallback_command(self) -> Twist:
         cmd = Twist()
@@ -1706,7 +1746,7 @@ class LidarOpenSpaceExplorer(Node):
             if distance_to_home_target <= self.mission_home_goal_tolerance_m:
                 return self.finish_return_home()
 
-        if self.home_target is None or self.home_replan_due():
+        if self.home_target is None and self.home_replan_due():
             self.plan_home_target()
 
         if self.home_target is None:
@@ -1751,6 +1791,7 @@ class LidarOpenSpaceExplorer(Node):
                     'RETURN_HOME path direction is blocked by scan; stopping.',
                     throttle_duration_sec=2.0,
                 )
+                self.clear_home_target()
                 return cmd
 
             speed = self.speed_for_clearance(
@@ -1971,6 +2012,7 @@ class LidarOpenSpaceExplorer(Node):
             self.publish_suppressed_markers()
             return None
 
+        replanned = False
         while self.current_frontier is not None:
             waypoint = self.active_frontier_waypoint()
             if waypoint is None:
@@ -1982,6 +2024,10 @@ class LidarOpenSpaceExplorer(Node):
 
             if not self.path_segment_safe(waypoint):
                 self.suppress_current_frontier('map_blocked')
+                if not replanned:
+                    replanned = True
+                    self.plan_frontier_target()
+                    continue
                 return cmd
             body_vector = self.map_target_vector_in_body(waypoint[0], waypoint[1])
             if body_vector is None:
@@ -2001,6 +2047,10 @@ class LidarOpenSpaceExplorer(Node):
                 )
                 self.clear_current_frontier()
                 self.publish_suppressed_markers()
+                if not replanned:
+                    replanned = True
+                    self.plan_frontier_target()
+                    continue
                 return cmd
 
             if distance_m < 1e-6:

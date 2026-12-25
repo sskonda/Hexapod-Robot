@@ -326,6 +326,14 @@ def test_yaw_disturbance_beyond_control_authority(drift):
     assert result['fault'] and result['stopped_ticks'] == 30, result
 
 
+@pytest.mark.parametrize('name,limit',[('straight',3500),('T_branch',8000)])
+def test_continuous_navigation_at_control_rate(name,limit):
+    result = checked(simulate(name,dt=.1,limit=limit))
+    assert result['reached_exit'] and not result['fault'], result
+    assert result['stops_before_exit'] == 0, result
+    assert result['max_command_accel_mps2'] <= .0251, result
+
+
 if __name__ == '__main__':
     import sys
     known = '--known' in sys.argv
