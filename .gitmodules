@@ -1,0 +1,6 @@
+# Author: Sanat Konda
+# Date: 2026-12-25
+# Purpose: Reproduce the pinned RPLIDAR ROS 2 dependency from a clean checkout.
+[submodule "ros2/rplidar_ros"]
+    path = ros2/rplidar_ros
+    url = https://github.com/Slamtec/rplidar_ros.git

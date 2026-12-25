@@ -493,8 +493,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'strategy',
-            default_value='bfs',
-            description='Frontier search strategy: "bfs" maps nearest frontiers first, "dfs" dives deeper.',
+            default_value='dijkstra',
+            description='Weighted shortest-path search; legacy BFS/DFS settings map to Dijkstra.',
         ),
         DeclareLaunchArgument(
             'explorer_reactive_fallback',
@@ -793,7 +793,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_qr_spin_enabled',
-            default_value='true',
+            default_value='false',
             description='Allow a slow stepped QR scan spin at a dead end.',
         ),
         DeclareLaunchArgument(
@@ -848,7 +848,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_qr_spin_pause_slam',
-            default_value='true',
+            default_value='false',
             description='Deactivate slam_toolbox while the robot spins in place for QR scanning.',
         ),
         DeclareLaunchArgument(
@@ -863,7 +863,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'mission_return_home_after_qr_spin',
-            default_value='true',
+            default_value='false',
             description='After the QR spin, switch to RETURN_HOME when a home QR marker is known.',
         ),
         DeclareLaunchArgument(

@@ -74,7 +74,7 @@ def test_tripod_lifted_group_switches_between_half_cycles():
             assert late_points[leg_index][2] > baseline_point[2]
 
 
-def test_tripod_cycle_travel_scale_matches_legacy_excursion():
+def test_tripod_cycle_travel_equals_stance_displacement():
     planar_deltas = [[0.875, 0.0] for _ in range(6)]
     scaled_travel = cycle_planar_travel_from_deltas(
         planar_deltas,
@@ -83,5 +83,5 @@ def test_tripod_cycle_travel_scale_matches_legacy_excursion():
     )
 
     for travel in scaled_travel:
-        assert travel[0] == pytest.approx(70.0)
+        assert travel[0] == pytest.approx(17.5)
         assert travel[1] == pytest.approx(0.0)

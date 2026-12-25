@@ -1,10 +1,4 @@
-import math
-
 from .yaw_control import clamp, normalize_angle
-
-
-def clamp(value, min_value, max_value):
-    return max(min_value, min(max_value, value))
 
 
 class AngleKalmanFilter:

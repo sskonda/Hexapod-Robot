@@ -17,6 +17,8 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
+from .yaw_control import rotate_vector_by_quaternion, normalize_angle
+
 
 COLOR_TABLE: Dict[str, Tuple[int, Tuple[float, float, float, float]]] = {
     'red': (1, (1.0, 0.1, 0.1, 0.95)),
@@ -37,7 +39,9 @@ class QrWallMarkerNode(Node):
     def __init__(self):
         super().__init__('qr_wall_marker')
 
-        self.declare_parameter('qr_text_topic', '/qr_code/text')
+        self.declare_parameter('qr_text_topic', '/qr_code/text')  # Legacy text-only topic.
+        self.declare_parameter('qr_observation_topic', '/qr_code/observation')
+        self.declare_parameter('observation_tolerance_sec', 0.15)
         self.declare_parameter('scan_topic', '/scan')
         self.declare_parameter('marker_topic', '/qr_code/markers')
         self.declare_parameter('marker_state_topic', '/qr_code/marker_state')
@@ -53,7 +57,8 @@ class QrWallMarkerNode(Node):
         self.declare_parameter('startup_clear_duration_sec', 8.0)
         self.declare_parameter('startup_clear_period_sec', 0.5)
 
-        self.qr_text_topic = str(self.get_parameter('qr_text_topic').value)
+        self.qr_observation_topic = str(self.get_parameter('qr_observation_topic').value)
+        self.observation_tolerance_sec = max(0.01, float(self.get_parameter('observation_tolerance_sec').value))
         self.scan_topic = str(self.get_parameter('scan_topic').value)
         self.marker_topic = str(self.get_parameter('marker_topic').value)
         self.marker_state_topic = str(self.get_parameter('marker_state_topic').value)
@@ -99,10 +104,10 @@ class QrWallMarkerNode(Node):
         self.marker_pub = self.create_publisher(MarkerArray, self.marker_topic, marker_qos)
         self.marker_state_pub = self.create_publisher(String, self.marker_state_topic, state_qos)
         self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, qos_profile_sensor_data)
-        self.create_subscription(String, self.qr_text_topic, self.qr_text_callback, 10)
+        self.create_subscription(String, self.qr_observation_topic, self.observation_callback, 10)
 
         self.get_logger().info(
-            f'Projecting QR detections from {self.qr_text_topic} onto {self.marker_topic}'
+            f'Projecting calibrated QR observations from {self.qr_observation_topic} onto {self.marker_topic}'
         )
         self.publish_markers()
         self.publish_marker_state()
@@ -136,126 +141,63 @@ class QrWallMarkerNode(Node):
         self.latest_scan = msg
         self.latest_scan_stamp = self.get_clock().now()
 
-    def qr_text_callback(self, msg: String):
-        color_name = msg.data.strip().lower()
-        self.get_logger().info(f'Received QR text for map marker: {msg.data!r}')
-        if color_name not in COLOR_TABLE:
-            self.get_logger().warn(
-                f'Ignoring unsupported QR text {msg.data!r}. Expected one of {sorted(COLOR_TABLE)}.',
-                throttle_duration_sec=2.0,
-            )
-            return
-
-        if self.latest_scan is None or self.latest_scan_stamp is None:
-            self.get_logger().warn('QR detected before any LiDAR scan was available.', throttle_duration_sec=2.0)
-            return
-
-        if (self.get_clock().now() - self.latest_scan_stamp).nanoseconds > int(self.scan_timeout_sec * 1e9):
-            self.get_logger().warn('Latest LiDAR scan is stale, skipping QR wall marker.', throttle_duration_sec=2.0)
-            return
-
-        wall_point = self.project_front_wall_to_map(self.latest_scan)
-        if wall_point is None:
-            self.get_logger().warn('Could not find a valid front-wall LiDAR hit for QR marker.', throttle_duration_sec=2.0)
-            return
-
-        replaced = color_name in self.detected_markers
-        self.detected_markers[color_name] = wall_point
-        self.publish_markers()
-        self.publish_marker_state()
-        self.get_logger().info(
-            f'{"Replaced" if replaced else "Placed"} {color_name} QR marker at '
-            f'({wall_point[0]:.2f}, {wall_point[1]:.2f}) in {self.map_frame}.',
-            throttle_duration_sec=1.0,
-        )
-
-    def project_front_wall_to_map(self, scan: LaserScan) -> Optional[Tuple[float, float]]:
-        scan_frame = scan.header.frame_id.strip()
-        if not scan_frame:
-            return None
-
+    def observation_callback(self, msg):
         try:
-            base_from_scan = self.tf_buffer.lookup_transform(
-                self.base_frame,
-                scan_frame,
-                Time(),
-            )
-            map_from_scan = self.tf_buffer.lookup_transform(
-                self.map_frame,
-                scan_frame,
-                Time(),
-            )
-        except TransformException as exc:
-            self.get_logger().warn(
-                f'Could not transform {scan_frame} into {self.base_frame}/{self.map_frame}: {exc}',
-                throttle_duration_sec=2.0,
-            )
+            observation = json.loads(msg.data)
+            color = observation['text'].strip().lower()
+            frame = str(observation['frame_id'])
+            stamp = Time(nanoseconds=int(observation['stamp_ns']), clock_type=self.get_clock().clock_type)
+            ray = tuple(float(v) for v in observation['ray'])
+            if color not in COLOR_TABLE or len(ray) != 3 or not all(math.isfinite(v) for v in ray):
+                return
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return
+        scan = self.latest_scan
+        if scan is None or not 0 <= (self.get_clock().now() - stamp).nanoseconds * 1e-9 <= self.scan_timeout_sec:
+            return
+        scan_time = Time.from_msg(scan.header.stamp)
+        if abs((scan_time - stamp).nanoseconds) * 1e-9 > self.observation_tolerance_sec:
+            return
+        point = self.project_observation(scan, frame, stamp, ray)
+        if point is not None:
+            self.detected_markers[color] = point
+            self.publish_markers()
+            self.publish_marker_state()
+
+    def project_observation(self, scan, frame, stamp, ray):
+        try:
+            camera = self.tf_buffer.lookup_transform(scan.header.frame_id, frame, stamp).transform
+        except TransformException:
             return None
-
-        rotation = base_from_scan.transform.rotation
-        scan_to_base_yaw = quaternion_to_yaw(
-            rotation.x,
-            rotation.y,
-            rotation.z,
-            rotation.w,
-        )
-        desired_scan_angle = -scan_to_base_yaw + self.front_direction_offset_rad
-        measurement = self.find_front_measurement(scan, desired_scan_angle)
-        if measurement is None:
+        c = camera.translation
+        q = camera.rotation
+        direction = rotate_vector_by_quaternion(ray, (q.x, q.y, q.z, q.w))
+        if math.hypot(*direction[:2]) < 1e-6:
             return None
-
-        range_m, scan_angle = measurement
-        point_in_scan_x = range_m * math.cos(scan_angle)
-        point_in_scan_y = range_m * math.sin(scan_angle)
-
-        map_rotation = map_from_scan.transform.rotation
-        map_yaw = quaternion_to_yaw(
-            map_rotation.x,
-            map_rotation.y,
-            map_rotation.z,
-            map_rotation.w,
-        )
-        translation = map_from_scan.transform.translation
-        point_in_map_x = (
-            translation.x
-            + point_in_scan_x * math.cos(map_yaw)
-            - point_in_scan_y * math.sin(map_yaw)
-        )
-        point_in_map_y = (
-            translation.y
-            + point_in_scan_x * math.sin(map_yaw)
-            + point_in_scan_y * math.cos(map_yaw)
-        )
-        return point_in_map_x, point_in_map_y
-
-    def find_front_measurement(
-        self,
-        scan: LaserScan,
-        desired_scan_angle: float,
-    ) -> Optional[Tuple[float, float]]:
+        bearing = math.atan2(direction[1], direction[0])
         best = None
-        for index, raw_range in enumerate(scan.ranges):
-            if not math.isfinite(raw_range):
+        for i, distance in enumerate(scan.ranges):
+            if not math.isfinite(distance) or not scan.range_min <= distance <= scan.range_max:
                 continue
-            if raw_range < scan.range_min or raw_range > scan.range_max:
-                continue
-
-            angle = scan.angle_min + index * scan.angle_increment
-            angle_error = math.atan2(
-                math.sin(angle - desired_scan_angle),
-                math.cos(angle - desired_scan_angle),
-            )
-            abs_error = abs(angle_error)
-            if abs_error > self.front_search_half_width_rad:
-                continue
-
-            candidate = (abs_error, raw_range, angle)
-            if best is None or candidate < best:
-                best = candidate
-
+            angle = scan.angle_min + i*scan.angle_increment
+            x, y = distance*math.cos(angle), distance*math.sin(angle)
+            error = abs(normalize_angle(math.atan2(y-c.y, x-c.x) - bearing))
+            if error <= self.front_search_half_width_rad and (best is None or error < best[0]):
+                best = error, i, x, y
         if best is None:
             return None
-        return best[1], best[2]
+        _, i, x, y = best
+        beam_ns = Time.from_msg(scan.header.stamp).nanoseconds + int(i*scan.time_increment*1e9)
+        if abs(beam_ns - stamp.nanoseconds)*1e-9 > self.observation_tolerance_sec:
+            return None
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.map_frame, scan.header.frame_id, Time(nanoseconds=beam_ns, clock_type=self.get_clock().clock_type)).transform
+        except TransformException:
+            return None
+        q, t = transform.rotation, transform.translation
+        dx, dy, _ = rotate_vector_by_quaternion((x, y, 0.0), (q.x, q.y, q.z, q.w))
+        return t.x + dx, t.y + dy
 
     def publish_markers(self):
         now = self.get_clock().now().to_msg()

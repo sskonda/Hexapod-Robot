@@ -83,7 +83,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'servo_dry_run',
-            default_value='false',
+            default_value='true',
             description='When true, servo_driver logs commands instead of driving hardware.',
         ),
         DeclareLaunchArgument(
@@ -131,7 +131,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'tripod_planar_travel_scale',
-            default_value='2.0',
+            default_value='0.5',
             description='Planar foot-travel multiplier for the tripod gait. Increase slightly if the robot still under-travels.',
         ),
         DeclareLaunchArgument(
@@ -402,6 +402,7 @@ def generate_launch_description():
                 str(config_dir / 'locomotion.yaml'),
                 {
                     'use_imu': use_imu,
+                    'imu_roll': imu_roll, 'imu_pitch': imu_pitch, 'imu_yaw': imu_yaw,
                     'yaw_kp': yaw_kp,
                     'yaw_correction_gain': yaw_correction_gain,
                     'yaw_ki': yaw_ki,

@@ -14,17 +14,17 @@ from dataclasses import dataclass
 
 import rclpy
 from geometry_msgs.msg import Point, Twist
-from lifecycle_msgs.msg import Transition
-from lifecycle_msgs.srv import ChangeState
 from nav_msgs.msg import OccupancyGrid
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
+
+from .yaw_control import rotate_vector_by_quaternion
 
 
 def clamp(value: float, min_value: float, max_value: float) -> float:
@@ -132,7 +132,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('map_timeout_sec', 2.5)
         self.declare_parameter('enabled', True)
         self.declare_parameter('exploration_mode', 'frontier')
-        self.declare_parameter('search_strategy', 'bfs')
+        self.declare_parameter('search_strategy', 'dijkstra')
         self.declare_parameter('reactive_fallback', True)
         self.declare_parameter('use_tf_for_scan_frame', True)
         self.declare_parameter('scan_yaw_offset_deg', 0.0)
@@ -215,7 +215,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('bug_max_duration_sec', 15.0)
         self.declare_parameter('bug_front_angle_deg', 30.0)
         self.declare_parameter('bug_side_angle_deg', 75.0)
-        self.declare_parameter('qr_spin_enabled', True)
+        self.declare_parameter('qr_spin_enabled', False)
         self.declare_parameter('qr_spin_cmd_angular_z_rad_s', 0.08)
         self.declare_parameter('qr_spin_step_angle_deg', 25.0)
         self.declare_parameter('qr_spin_step_duration_sec', 0.0)
@@ -226,10 +226,10 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('qr_spin_front_dead_end_distance_m', 0.55)
         self.declare_parameter('qr_spin_side_dead_end_distance_m', 0.55)
         self.declare_parameter('qr_spin_qr_text_topic', '/qr_code/text')
-        self.declare_parameter('qr_spin_pause_slam', True)
+        self.declare_parameter('qr_spin_pause_slam', False)
         self.declare_parameter('qr_spin_slam_node_name', '/slam_toolbox')
         self.declare_parameter('qr_spin_stop_on_qr_detected', True)
-        self.declare_parameter('mission_return_home_after_qr_spin', True)
+        self.declare_parameter('mission_return_home_after_qr_spin', False)
         self.declare_parameter('mission_home_marker_state_topic', '/qr_code/marker_state')
         self.declare_parameter('mission_home_marker_name', '')
         self.declare_parameter('mission_home_standoff_min_m', 0.35)
@@ -281,14 +281,12 @@ class LidarOpenSpaceExplorer(Node):
         self.qr_spin_phase = 'idle'
         self.qr_spin_started_sec = 0.0
         self.qr_spin_phase_started_sec = 0.0
-        self.qr_spin_accumulated_yaw_rad = 0.0
         self.qr_spin_accumulated_angle_rad = 0.0
         self.qr_spin_last_start_sec = -math.inf
         self.qr_spin_count = 0
-        self.qr_spin_slam_was_paused = False
-        self.slam_transition_future = None
-        self.qr_spin_waiting_for_slam_pause = False
-        self.qr_spin_slam_pause_requested_sec = 0.0
+        self.last_gyro_stamp = None
+        self.spin_step_yaw = 0.0
+        self.planner_cache = None
 
         self._load_parameters()
 
@@ -296,7 +294,8 @@ class LidarOpenSpaceExplorer(Node):
         self.marker_pub = self.create_publisher(MarkerArray, self.target_marker_topic, 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, 10)
+        self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, qos_profile_sensor_data)
+        self.create_subscription(Imu, '/imu/data_raw', self.gyro_callback, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, self.map_topic, self.map_callback, 10)
         self.create_subscription(String, self.qr_spin_qr_text_topic, self.qr_text_callback, 10)
         marker_state_qos = QoSProfile(depth=1)
@@ -307,10 +306,6 @@ class LidarOpenSpaceExplorer(Node):
             self.mission_home_marker_state_topic,
             self.marker_state_callback,
             marker_state_qos,
-        )
-        self.slam_change_state_client = self.create_client(
-            ChangeState,
-            self.slam_change_state_service_name(),
         )
         self.add_on_set_parameters_callback(self.parameter_update_callback)
         self.create_timer(1.0 / self.cmd_vel_rate_hz, self.control_loop)
@@ -631,7 +626,8 @@ class LidarOpenSpaceExplorer(Node):
         self.qr_spin_qr_text_topic = str(
             self.get_parameter('qr_spin_qr_text_topic').value
         )
-        self.qr_spin_pause_slam = as_bool(self.get_parameter('qr_spin_pause_slam').value)
+        if as_bool(self.get_parameter('qr_spin_pause_slam').value):
+            self.get_logger().warn('QR spin no longer pauses SLAM; keeping localization active.')
         self.qr_spin_slam_node_name = str(
             self.get_parameter('qr_spin_slam_node_name').value
         )
@@ -677,15 +673,10 @@ class LidarOpenSpaceExplorer(Node):
             return 'frontier'
         return mode
 
-    def normalized_search_strategy(self, value: str) -> str:
-        strategy = value.strip().lower()
-        if strategy not in ('bfs', 'dfs'):
-            self.get_logger().warn(
-                f'Unsupported search_strategy "{value}". Falling back to bfs.',
-                throttle_duration_sec=2.0,
-            )
-            return 'bfs'
-        return strategy
+    def normalized_search_strategy(self, value):
+        if value.strip().lower() != 'dijkstra':
+            self.get_logger().warn('Legacy search strategy replaced by weighted Dijkstra.')
+        return 'dijkstra'
 
     def normalized_bug_wall_side(self, value: str) -> str:
         side = value.strip().lower()
@@ -698,6 +689,7 @@ class LidarOpenSpaceExplorer(Node):
         return side
 
     def parameter_update_callback(self, parameters):
+        self.planner_cache = None
         for parameter in parameters:
             if parameter.name == 'map_frame':
                 self.map_frame = str(parameter.value)
@@ -860,14 +852,8 @@ class LidarOpenSpaceExplorer(Node):
                 self.qr_spin_side_dead_end_distance_m = max(0.0, float(parameter.value))
             elif parameter.name == 'qr_spin_qr_text_topic':
                 self.qr_spin_qr_text_topic = str(parameter.value)
-            elif parameter.name == 'qr_spin_pause_slam':
-                self.qr_spin_pause_slam = as_bool(parameter.value)
-            elif parameter.name == 'qr_spin_slam_node_name':
-                self.qr_spin_slam_node_name = str(parameter.value)
-                self.slam_change_state_client = self.create_client(
-                    ChangeState,
-                    self.slam_change_state_service_name(),
-                )
+            elif parameter.name == 'qr_spin_pause_slam' and as_bool(parameter.value):
+                return SetParametersResult(successful=False, reason='SLAM must remain active during QR spin')
             elif parameter.name == 'qr_spin_stop_on_qr_detected':
                 self.qr_spin_stop_on_qr_detected = as_bool(parameter.value)
             elif parameter.name == 'mission_return_home_after_qr_spin':
@@ -998,6 +984,12 @@ class LidarOpenSpaceExplorer(Node):
         self.latest_scan_time = self.get_clock().now()
 
     def map_callback(self, msg: OccupancyGrid):
+        self.planner_cache = None
+        if not self.valid_grid(msg) or msg.header.frame_id != self.map_frame:
+            self.latest_map = None
+            self.clear_current_frontier()
+            self.clear_home_target()
+            return
         self.latest_map = msg
         self.latest_map_time = self.get_clock().now()
         if self.ensure_visited_grid(msg):
@@ -1064,6 +1056,9 @@ class LidarOpenSpaceExplorer(Node):
         )
         self.home_marker_name = str(marker_name)
         self.home_marker_xy = marker_xy
+        if not all(math.isfinite(v) for v in marker_xy):
+            self.home_marker_xy = None
+            return
         if changed:
             self.clear_home_target()
             self.get_logger().info(
@@ -1085,9 +1080,9 @@ class LidarOpenSpaceExplorer(Node):
 
         if not self.enabled or self.latest_scan is None or self.latest_scan_time is None:
             if self.qr_spin_active:
-                self.finish_qr_spin_maneuver()
+                self.abort_qr_spin()
             self.clear_target_markers()
-            self.cmd_pub.publish(cmd)
+            self.publish_motion(cmd)
             return
 
         scan_age_sec = (
@@ -1095,66 +1090,111 @@ class LidarOpenSpaceExplorer(Node):
         ).nanoseconds * 1e-9
         if scan_age_sec > self.scan_timeout_sec:
             if self.qr_spin_active:
-                self.finish_qr_spin_maneuver()
+                self.abort_qr_spin()
             self.get_logger().warn(
                 f'Scan timeout ({scan_age_sec:.2f}s old). Stopping.',
                 throttle_duration_sec=2.0,
             )
-            self.cmd_pub.publish(cmd)
+            self.publish_motion(cmd)
             return
 
         if self.mission_mode == 'done':
             self.clear_target_markers()
-            self.cmd_pub.publish(cmd)
+            self.publish_motion(cmd)
             return
 
         if self.qr_spin_active or self.mission_mode == 'qr_spin':
             spin_cmd = self.update_qr_spin_maneuver()
-            self.cmd_pub.publish(spin_cmd if spin_cmd is not None else cmd)
+            self.publish_motion(spin_cmd if spin_cmd is not None else cmd)
             return
 
         if self.mission_mode == 'return_home':
-            wall_escape_cmd = self.wall_escape_command()
-            if wall_escape_cmd is not None:
-                self.publish_reactive_markers(None)
-                self.cmd_pub.publish(wall_escape_cmd)
-                return
-
             home_cmd = self.return_home_control()
             if home_cmd is not None:
-                self.cmd_pub.publish(home_cmd)
+                self.publish_motion(home_cmd)
                 return
 
-            if self.reactive_fallback:
-                self.cmd_pub.publish(self.reactive_fallback_command())
-            else:
-                self.clear_target_markers()
-                self.cmd_pub.publish(cmd)
+            self.clear_target_markers()
+            self.publish_motion(cmd)
             return
 
         wall_escape_cmd = self.wall_escape_command()
         if wall_escape_cmd is not None:
             self.reset_frontier_progress()
             self.publish_reactive_markers(None)
-            self.cmd_pub.publish(wall_escape_cmd)
+            self.publish_motion(wall_escape_cmd)
             return
 
         if self.exploration_mode == 'frontier':
             frontier_cmd = self.frontier_control()
             if frontier_cmd is not None and self.cmd_is_nonzero(frontier_cmd):
-                self.cmd_pub.publish(frontier_cmd)
+                self.publish_motion(frontier_cmd)
                 return
             self.get_logger().info(
                 'No map target; using simple LiDAR heading.',
                 throttle_duration_sec=4.0,
             )
-            if self.should_start_qr_spin_maneuver():
-                self.start_qr_spin_maneuver()
+            if self.should_start_qr_spin_maneuver() and self.start_qr_spin_maneuver():
                 spin_cmd = self.update_qr_spin_maneuver()
-                self.cmd_pub.publish(spin_cmd if spin_cmd is not None else cmd)
+                self.publish_motion(spin_cmd if spin_cmd is not None else cmd)
                 return
 
-        self.cmd_pub.publish(self.reactive_fallback_command())
+        self.publish_motion(self.reactive_fallback_command() if self.reactive_fallback or self.exploration_mode == 'reactive' else cmd)
+
+    def publish_motion(self, cmd):
+        if (not all(math.isfinite(v) for v in (cmd.linear.x, cmd.linear.y, cmd.angular.z))
+                or (self.cmd_is_nonzero(cmd) and not self.safe_motion(cmd))):
+            self.get_logger().warn('Motion blocked by scan/footprint guard', throttle_duration_sec=1.0)
+            cmd = Twist()
+            if self.qr_spin_active:
+                self.abort_qr_spin()
+        self.cmd_pub.publish(cmd)
+
+    def safe_motion(self, cmd):
+        scan = self.latest_scan
+        if (scan is None or not scan.ranges or not all(math.isfinite(v) for v in
+                (scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max))
+                or scan.angle_increment == 0 or not 0 <= scan.range_min < scan.range_max):
+            return False
+        vx, vy, wz = cmd.linear.x, cmd.linear.y, cmd.angular.z
+        if not all(math.isfinite(v) for v in (vx, vy, wz)):
+            return False
+        age = (self.get_clock().now() - Time.from_msg(scan.header.stamp)).nanoseconds * 1e-9
+        if not 0 <= age <= self.scan_timeout_sec:
+            return False
+        try:
+            tf = self.tf_buffer.lookup_transform(self.base_frame, scan.header.frame_id, Time.from_msg(scan.header.stamp))
+        except TransformException:
+            return False
+        t, q = tf.transform.translation, tf.transform.rotation
+        rotation = quaternion_to_yaw(q.x, q.y, q.z, q.w)
+        radius = max(self.robot_radius_m + self.planner_safety_margin_m,
+                     self.obstacle_stop_distance_m)
+        speed = math.hypot(vx, vy)
+        # Include one command timeout plus a scan/control reaction margin.
+        horizon = self.scan_timeout_sec + 0.5 + 1.0 / self.cmd_vel_rate_hz
+        dx, dy = vx * horizon, vy * horizon
+        limit = dx*dx + dy*dy
+        heading = math.atan2(vy, vx)
+        half_sector = math.pi if abs(wz) > 1e-6 else math.pi / 2
+        beams = valid = 0
+        for i, raw in enumerate(scan.ranges):
+            angle = scan.angle_min + i * scan.angle_increment + rotation
+            if abs(normalize_angle(angle - heading)) > half_sector:
+                continue
+            beams += 1
+            if raw == -math.inf or (math.isfinite(raw) and 0 < raw < scan.range_min):
+                return False
+            distance = self.sanitize_range(raw, scan.range_min, scan.range_max)
+            if distance is None:
+                continue
+            valid += 1
+            x, y = t.x + distance*math.cos(angle), t.y + distance*math.sin(angle)
+            u = clamp((x*dx + y*dy) / limit, 0, 1) if limit else 0
+            if math.hypot(x - u*dx, y - u*dy) <= radius:
+                return False
+        expected = 2 * half_sector / abs(scan.angle_increment)
+        return beams >= 0.85 * expected and valid >= 0.9 * beams and speed <= self.max_speed_mps + self.max_lateral_speed_mps
 
     def reactive_fallback_command(self) -> Twist:
         cmd = Twist()
@@ -1255,187 +1295,100 @@ class LidarOpenSpaceExplorer(Node):
             )
         return detected
 
-    def start_qr_spin_maneuver(self) -> bool:
-        if not self.should_start_qr_spin_maneuver():
-            return False
+    def gyro_callback(self, msg):
+        stamp = Time.from_msg(msg.header.stamp)
+        now = self.get_clock().now()
+        if not 0 <= (now - stamp).nanoseconds * 1e-9 <= 0.25:
+            return
+        try:
+            q = self.tf_buffer.lookup_transform(self.base_frame, msg.header.frame_id, stamp).transform.rotation
+        except TransformException:
+            return
+        rate = rotate_vector_by_quaternion(
+            (msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z),
+            (q.x, q.y, q.z, q.w)
+        )[2]
+        if not math.isfinite(rate):
+            return
+        if self.last_gyro_stamp is not None:
+            dt = (stamp - self.last_gyro_stamp).nanoseconds * 1e-9
+            if dt <= 0:
+                return
+            if dt > 0.25:
+                self.last_gyro_stamp = stamp
+                if self.qr_spin_active:
+                    self.abort_qr_spin()
+                return
+            if self.qr_spin_active:
+                self.qr_spin_accumulated_angle_rad += rate * dt
+        self.last_gyro_stamp = stamp
 
-        now_sec = self.now_sec()
+    def gyro_is_fresh(self):
+        return self.last_gyro_stamp is not None and 0 <= (
+            self.get_clock().now() - self.last_gyro_stamp
+        ).nanoseconds * 1e-9 <= 0.25
+
+    def start_qr_spin_maneuver(self):
+        if (not self.should_start_qr_spin_maneuver() or not self.gyro_is_fresh()
+                or min(self.qr_spin_cmd_angular_z_rad_s, self.max_turn_rate_rad_s) <= 0):
+            return False
         self.mission_mode = 'qr_spin'
         self.qr_spin_active = True
         self.qr_spin_phase = 'spin'
-        self.qr_spin_started_sec = now_sec
-        self.qr_spin_phase_started_sec = now_sec
-        self.qr_spin_accumulated_angle_rad = 0.0
-        self.qr_spin_accumulated_yaw_rad = 0.0
-        self.qr_spin_last_start_sec = now_sec
+        self.qr_spin_started_sec = self.qr_spin_phase_started_sec = self.now_sec()
+        self.qr_spin_accumulated_angle_rad = self.spin_step_yaw = 0.0
+        self.qr_spin_last_start_sec = self.now_sec()
         self.qr_spin_count += 1
         self.reset_frontier_progress()
-        self.pause_slam_for_qr_spin()
-        self.get_logger().info(
-            f'Starting QR spin maneuver {self.qr_spin_count}/'
-            f'{self.qr_spin_max_count}: step={math.degrees(self.qr_spin_step_angle_rad):.1f} deg, '
-            f'pause={self.qr_spin_pause_duration_sec:.1f}s.'
-        )
         return True
 
-    def update_qr_spin_maneuver(self) -> Twist | None:
-        if not self.qr_spin_active:
-            return None
-
+    def update_qr_spin_maneuver(self):
         cmd = Twist()
-
-        if self.qr_spin_waiting_for_slam_pause:
-            wait_sec = self.now_sec() - self.qr_spin_slam_pause_requested_sec
-            if (
-                self.slam_transition_future is not None
-                and not self.slam_transition_future.done()
-                and wait_sec < 2.0
-            ):
-                return cmd
-            if self.slam_transition_future is not None and not self.slam_transition_future.done():
-                self.get_logger().warn(
-                    'Timed out waiting for SLAM deactivate response; continuing QR spin anyway.',
-                    throttle_duration_sec=2.0,
-                )
-            self.qr_spin_waiting_for_slam_pause = False
-            self.qr_spin_started_sec = self.now_sec()
-            self.qr_spin_phase_started_sec = self.qr_spin_started_sec
-            try:
-                transition_done = (
-                    self.slam_transition_future is not None
-                    and self.slam_transition_future.done()
-                )
-                response = (
-                    self.slam_transition_future.result()
-                    if transition_done
-                    else None
-                )
-                if response is not None and not response.success:
-                    self.qr_spin_slam_was_paused = False
-                    self.get_logger().warn(
-                        'SLAM deactivate request was rejected; continuing QR spin anyway.',
-                        throttle_duration_sec=2.0,
-                    )
-            except Exception as exc:
-                self.qr_spin_slam_was_paused = False
-                self.get_logger().warn(
-                    f'SLAM deactivate request failed: {exc}. Continuing QR spin anyway.',
-                    throttle_duration_sec=2.0,
-                )
+        if not self.qr_spin_active:
             return cmd
-
-        now_sec = self.now_sec()
-        if self.qr_spin_qr_seen_during_spin():
-            self.get_logger().info(
-                f'QR text "{self.last_qr_text}" seen during spin; stopping QR scan early.'
-            )
+        if not self.qr_spin_enabled or not self.gyro_is_fresh():
+            self.abort_qr_spin()
+            return cmd
+        if self.qr_spin_qr_seen_during_spin() or self.qr_spin_accumulated_angle_rad >= self.qr_spin_total_angle_rad:
             self.finish_qr_spin_maneuver()
             return cmd
-
+        elapsed = self.now_sec() - self.qr_spin_phase_started_sec
         if self.qr_spin_phase == 'spin':
-            spin_duration_sec = self.qr_spin_current_step_duration_sec()
-            elapsed_sec = now_sec - self.qr_spin_phase_started_sec
-            if elapsed_sec < spin_duration_sec:
-                cmd.angular.z = self.qr_spin_cmd_angular_z_rad_s
-                return cmd
-
-            self.qr_spin_accumulated_angle_rad += (
-                abs(self.qr_spin_cmd_angular_z_rad_s) * elapsed_sec
-            )
-            self.qr_spin_phase = 'pause'
-            self.qr_spin_phase_started_sec = now_sec
-            self.get_logger().info(
-                f'QR spin pause: accumulated='
-                f'{math.degrees(self.qr_spin_accumulated_angle_rad):.1f} deg.',
-                throttle_duration_sec=2.0,
-            )
-            return cmd
-
-        if self.qr_spin_phase == 'pause':
-            elapsed_sec = now_sec - self.qr_spin_phase_started_sec
-            if elapsed_sec < self.qr_spin_pause_duration_sec:
-                return cmd
-            if self.qr_spin_accumulated_angle_rad >= self.qr_spin_total_angle_rad:
-                self.finish_qr_spin_maneuver()
-                return cmd
+            progress = self.qr_spin_accumulated_angle_rad - self.spin_step_yaw
+            if progress >= self.qr_spin_step_angle_rad:
+                self.qr_spin_phase = 'pause'
+                self.qr_spin_phase_started_sec = self.now_sec()
+            elif elapsed > 2 * self.qr_spin_current_step_duration_sec() + 1:
+                self.abort_qr_spin()
+            else:
+                cmd.angular.z = min(self.qr_spin_cmd_angular_z_rad_s, self.max_turn_rate_rad_s)
+        elif elapsed >= self.qr_spin_pause_duration_sec:
             self.qr_spin_phase = 'spin'
-            self.qr_spin_phase_started_sec = now_sec
-            return cmd
-
-        self.qr_spin_phase = 'spin'
-        self.qr_spin_phase_started_sec = now_sec
+            self.spin_step_yaw = self.qr_spin_accumulated_angle_rad
+            self.qr_spin_phase_started_sec = self.now_sec()
         return cmd
 
-    def finish_qr_spin_maneuver(self):
-        if not self.qr_spin_active and self.mission_mode != 'qr_spin':
-            return
-
+    def abort_qr_spin(self):
         self.qr_spin_active = False
         self.qr_spin_phase = 'idle'
-        self.qr_spin_phase_started_sec = 0.0
-        self.qr_spin_accumulated_yaw_rad = 0.0
-        self.qr_spin_accumulated_angle_rad = 0.0
-        self.resume_slam_after_qr_spin()
-        self.get_logger().info('Finished QR spin maneuver.')
+        self.mission_mode = 'explore'
+        self.get_logger().warn('QR spin aborted: stale feedback, obstruction or no progress.')
 
+    def finish_qr_spin_maneuver(self):
+        self.qr_spin_active = False
+        self.qr_spin_phase = 'idle'
         if self.mission_return_home_after_qr_spin and self.home_marker_xy is not None:
             self.start_return_home_mode()
         else:
             self.mission_mode = 'explore'
 
-    def qr_spin_current_step_duration_sec(self) -> float:
-        if self.qr_spin_step_duration_sec > 0.0:
-            return self.qr_spin_step_duration_sec
-        if self.qr_spin_cmd_angular_z_rad_s <= 0.0:
-            return 0.0
-        return self.qr_spin_step_angle_rad / self.qr_spin_cmd_angular_z_rad_s
+    def qr_spin_current_step_duration_sec(self):
+        rate = min(self.qr_spin_cmd_angular_z_rad_s, self.max_turn_rate_rad_s)
+        return self.qr_spin_step_duration_sec or self.qr_spin_step_angle_rad / max(rate, 1e-6)
 
-    def qr_spin_qr_seen_during_spin(self) -> bool:
-        return (
-            self.qr_spin_stop_on_qr_detected
-            and self.last_qr_seen_sec is not None
-            and self.last_qr_seen_sec >= self.qr_spin_started_sec
-        )
-
-    def slam_change_state_service_name(self) -> str:
-        node_name = self.qr_spin_slam_node_name.strip() or '/slam_toolbox'
-        node_name = '/' + node_name.strip('/')
-        return f'{node_name}/change_state'
-
-    def pause_slam_for_qr_spin(self):
-        if not self.qr_spin_pause_slam:
-            return
-        if not self.slam_change_state_client.service_is_ready():
-            self.get_logger().warn(
-                f'SLAM lifecycle service {self.slam_change_state_service_name()} '
-                'is not ready; QR spin will continue without pausing SLAM.',
-                throttle_duration_sec=5.0,
-            )
-            return
-        request = ChangeState.Request()
-        request.transition.id = Transition.TRANSITION_DEACTIVATE
-        self.qr_spin_slam_was_paused = True
-        self.qr_spin_waiting_for_slam_pause = True
-        self.qr_spin_slam_pause_requested_sec = self.now_sec()
-        self.slam_transition_future = self.slam_change_state_client.call_async(request)
-        self.get_logger().info('Requested SLAM deactivate before QR spin.')
-
-    def resume_slam_after_qr_spin(self):
-        if not self.qr_spin_slam_was_paused:
-            return
-        self.qr_spin_slam_was_paused = False
-        self.qr_spin_waiting_for_slam_pause = False
-        if not self.slam_change_state_client.service_is_ready():
-            self.get_logger().warn(
-                f'SLAM lifecycle service {self.slam_change_state_service_name()} '
-                'is not ready; could not reactivate SLAM after QR spin.',
-                throttle_duration_sec=5.0,
-            )
-            return
-        request = ChangeState.Request()
-        request.transition.id = Transition.TRANSITION_ACTIVATE
-        self.slam_transition_future = self.slam_change_state_client.call_async(request)
-        self.get_logger().info('Requested SLAM activate after QR spin.')
+    def qr_spin_qr_seen_during_spin(self):
+        return (self.qr_spin_stop_on_qr_detected and self.last_qr_seen_sec is not None
+                and self.last_qr_seen_sec >= self.qr_spin_started_sec)
 
     def start_return_home_mode(self) -> bool:
         if self.home_marker_xy is None:
@@ -1468,7 +1421,8 @@ class LidarOpenSpaceExplorer(Node):
             )
             return cmd
 
-        map_age_sec = (self.get_clock().now() - self.latest_map_time).nanoseconds * 1e-9
+        map_age_sec = max((self.get_clock().now() - self.latest_map_time).nanoseconds,
+                          (self.get_clock().now() - Time.from_msg(self.latest_map.header.stamp)).nanoseconds) * 1e-9
         if map_age_sec > self.map_timeout_sec:
             self.get_logger().warn(
                 f'RETURN_HOME map timeout ({map_age_sec:.2f}s old); stopping.',
@@ -1507,6 +1461,9 @@ class LidarOpenSpaceExplorer(Node):
             if waypoint is None:
                 return self.finish_return_home()
 
+            if not self.path_segment_safe(waypoint):
+                self.clear_home_target()
+                return cmd
             body_vector = self.map_target_vector_in_body(waypoint[0], waypoint[1])
             if body_vector is None:
                 return cmd
@@ -1531,7 +1488,7 @@ class LidarOpenSpaceExplorer(Node):
                 return cmd
 
             speed = self.speed_for_clearance(
-                scan_clearance if scan_clearance is not None else self.obstacle_slow_distance_m
+                scan_clearance if scan_clearance is not None else 0.0
             )
             if self.crab_motion:
                 cmd.linear.x = speed * (body_x / distance_m)
@@ -1597,13 +1554,8 @@ class LidarOpenSpaceExplorer(Node):
     def plan_home_target(self):
         grid = self.latest_map
         marker_xy = self.home_marker_xy
-        if marker_xy is None or grid is None or grid.info.width <= 0 or grid.info.height <= 0:
-            return
-        if grid.info.resolution <= 0.0:
-            self.get_logger().warn(
-                'RETURN_HOME planner cannot use a map with invalid resolution.',
-                throttle_duration_sec=2.0,
-            )
+        self.home_target = None
+        if marker_xy is None or not self.valid_grid(grid):
             return
 
         self.last_home_plan_time = self.get_clock().now()
@@ -1611,51 +1563,23 @@ class LidarOpenSpaceExplorer(Node):
         if robot_pose is None:
             return
 
-        planner = self.build_planner_grid(grid)
+        planner = self.planner_for_map(grid)
         start = self.world_to_grid(grid, robot_pose[0], robot_pose[1])
         if start is None:
             return
 
         width = grid.info.width
         height = grid.info.height
-        cell_count = width * height
         start_index = self.grid_index(start[0], start[1], width)
         if not planner.safe[start_index]:
-            nearest = self.nearest_safe_cell(planner, start[0], start[1])
-            if nearest is None:
-                self.get_logger().warn(
-                    'RETURN_HOME planner cannot find a safe start cell near the robot.',
-                    throttle_duration_sec=2.0,
-                )
-                return
-            start_index = self.grid_index(nearest[0], nearest[1], width)
-
-        reachable = bytearray(cell_count)
-        parent = [-1] * cell_count
-        path_cost_cells = [math.inf] * cell_count
-        pending = deque([start_index])
-        reachable[start_index] = 1
-        parent[start_index] = start_index
-        path_cost_cells[start_index] = 0.0
-        searched = 0
-
-        while pending:
-            current = pending.popleft()
-            searched += 1
-            for neighbor in self.safe_neighbor_indices(current, planner):
-                if reachable[neighbor]:
-                    continue
-                reachable[neighbor] = 1
-                parent[neighbor] = current
-                path_cost_cells[neighbor] = (
-                    path_cost_cells[current] + self.grid_step_cost(current, neighbor, width)
-                )
-                pending.append(neighbor)
-
-        origin = grid.info.origin.position
+            return
+        reachable, parent, path_cost_cells = self.shortest_paths(planner, start_index)
+        searched = sum(reachable)
         resolution = grid.info.resolution
-        home_grid_x = int((marker_xy[0] - origin.x) / resolution)
-        home_grid_y = int((marker_xy[1] - origin.y) / resolution)
+        home_cell = self.world_to_grid(grid, *marker_xy)
+        if home_cell is None:
+            return
+        home_grid_x, home_grid_y = home_cell
         max_radius_cells = max(
             1,
             int(math.ceil(self.mission_home_standoff_max_m / resolution)),
@@ -1759,7 +1683,8 @@ class LidarOpenSpaceExplorer(Node):
         if robot_pose is not None:
             self.mark_visited_around(self.latest_map, robot_pose[0], robot_pose[1])
 
-        map_age_sec = (self.get_clock().now() - self.latest_map_time).nanoseconds * 1e-9
+        map_age_sec = max((self.get_clock().now() - self.latest_map_time).nanoseconds,
+                          (self.get_clock().now() - Time.from_msg(self.latest_map.header.stamp)).nanoseconds) * 1e-9
         if map_age_sec > self.map_timeout_sec:
             self.get_logger().warn(
                 f'Map timeout ({map_age_sec:.2f}s old). Using scan-reactive fallback.',
@@ -1787,6 +1712,9 @@ class LidarOpenSpaceExplorer(Node):
 
             self.publish_frontier_markers(waypoint)
 
+            if not self.path_segment_safe(waypoint):
+                self.suppress_current_frontier('map_blocked')
+                return cmd
             body_vector = self.map_target_vector_in_body(waypoint[0], waypoint[1])
             if body_vector is None:
                 return None
@@ -1801,9 +1729,8 @@ class LidarOpenSpaceExplorer(Node):
                     throttle_duration_sec=2.0,
                 )
                 self.clear_current_frontier()
-                self.plan_frontier_target()
                 self.publish_suppressed_markers()
-                continue
+                return cmd
 
             body_angle = math.atan2(body_y, body_x)
             if (
@@ -1851,7 +1778,7 @@ class LidarOpenSpaceExplorer(Node):
                     return guard_cmd
 
             speed = self.speed_for_clearance(
-                scan_clearance if scan_clearance is not None else self.obstacle_slow_distance_m
+                scan_clearance if scan_clearance is not None else 0.0
             )
             if self.crab_motion:
                 cmd.linear.x = speed * (body_x / distance_m)
@@ -2541,7 +2468,7 @@ class LidarOpenSpaceExplorer(Node):
         self.current_path_index = 0
         self.reset_frontier_progress()
         self.get_logger().info(
-            f'New BFS target: reason={self.current_frontier.target_reason} '
+            f'New Dijkstra target: reason={self.current_frontier.target_reason} '
             f'({self.current_frontier.x_m:.2f}, {self.current_frontier.y_m:.2f}) '
             f'clearance={self.current_frontier.clearance_m:.2f} m, '
             f'adjacent_unknown={self.current_frontier.unknown_visible_cells}, '
@@ -2937,44 +2864,23 @@ class LidarOpenSpaceExplorer(Node):
 
     def robot_pose_in_map(self):
         try:
-            transform = self.tf_buffer.lookup_transform(
-                self.map_frame,
-                self.base_frame,
-                Time(),
-            )
+            transform = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, Time())
         except TransformException:
             return None
-
-        translation = transform.transform.translation
-        rotation = transform.transform.rotation
-        yaw = quaternion_to_yaw(rotation.x, rotation.y, rotation.z, rotation.w)
-        return translation.x, translation.y, yaw
-
-    def map_target_vector_in_body(self, target_x_m: float, target_y_m: float):
-        try:
-            transform = self.tf_buffer.lookup_transform(
-                self.map_frame,
-                self.base_frame,
-                Time(),
-            )
-        except TransformException as exc:
-            self.get_logger().warn(
-                f'Could not transform {self.base_frame} to {self.map_frame}: {exc}.',
-                throttle_duration_sec=2.0,
-            )
+        age = (self.get_clock().now() - Time.from_msg(transform.header.stamp)).nanoseconds * 1e-9
+        if not 0 <= age <= self.map_timeout_sec:
             return None
+        t, q = transform.transform.translation, transform.transform.rotation
+        pose = (t.x, t.y, quaternion_to_yaw(q.x, q.y, q.z, q.w))
+        return pose if all(math.isfinite(v) for v in pose) else None
 
-        translation = transform.transform.translation
-        rotation = transform.transform.rotation
-        robot_yaw = quaternion_to_yaw(rotation.x, rotation.y, rotation.z, rotation.w)
-        dx_map = target_x_m - translation.x
-        dy_map = target_y_m - translation.y
-        cos_yaw = math.cos(robot_yaw)
-        sin_yaw = math.sin(robot_yaw)
-        return (
-            cos_yaw * dx_map + sin_yaw * dy_map,
-            -sin_yaw * dx_map + cos_yaw * dy_map,
-        )
+    def map_target_vector_in_body(self, target_x_m, target_y_m):
+        pose = self.robot_pose_in_map()
+        if pose is None:
+            return None
+        dx, dy = target_x_m - pose[0], target_y_m - pose[1]
+        c, sn = math.cos(pose[2]), math.sin(pose[2])
+        return c*dx + sn*dy, -sn*dx + c*dy
 
     def min_scan_range_near_body_angle(self, body_angle_rad: float, window_rad: float):
         if self.latest_scan is None:
@@ -3018,122 +2924,75 @@ class LidarOpenSpaceExplorer(Node):
         rotation = transform.transform.rotation
         return quaternion_to_yaw(rotation.x, rotation.y, rotation.z, rotation.w)
 
+    def shortest_paths(self, planner, start):
+        size = planner.width * planner.height
+        cost, parent = [math.inf] * size, [-1] * size
+        cost[start], parent[start] = 0.0, start
+        queue = [(0.0, start)]
+        while queue:
+            distance, current = heapq.heappop(queue)
+            if distance != cost[current]:
+                continue
+            for neighbor in self.safe_neighbor_indices(current, planner):
+                candidate = distance + self.grid_step_cost(current, neighbor, planner.width)
+                if candidate < cost[neighbor]:
+                    cost[neighbor], parent[neighbor] = candidate, current
+                    heapq.heappush(queue, (candidate, neighbor))
+        return bytearray(p >= 0 for p in parent), parent, cost
+
+    def planner_for_map(self, grid):
+        if self.planner_cache is None:
+            self.planner_cache = self.build_planner_grid(grid)
+        return self.planner_cache
+
     def find_frontier_target(self):
         grid = self.latest_map
-        if grid is None or grid.info.width <= 0 or grid.info.height <= 0:
+        if not self.valid_grid(grid):
             return None
-        if grid.info.resolution <= 0.0:
-            self.get_logger().warn(
-                'Rejecting frontier search because /map resolution is invalid.',
-                throttle_duration_sec=2.0,
-            )
+        pose = self.robot_pose_in_map()
+        if pose is None:
             return None
-
-        try:
-            transform = self.tf_buffer.lookup_transform(
-                grid.header.frame_id or self.map_frame,
-                self.base_frame,
-                Time(),
-            )
-        except TransformException as exc:
-            self.get_logger().warn(
-                f'Cannot find robot pose in map for frontier search: {exc}.',
-                throttle_duration_sec=2.0,
-            )
+        self.mark_visited_around(grid, *pose[:2])
+        planner = self.planner_for_map(grid)
+        start_xy = self.world_to_grid(grid, *pose[:2])
+        if start_xy is None:
             return None
-
-        robot_x = transform.transform.translation.x
-        robot_y = transform.transform.translation.y
-        self.mark_visited_around(grid, robot_x, robot_y)
-        planner = self.build_planner_grid(grid)
-        start = self.world_to_grid(grid, robot_x, robot_y)
-        if start is None:
+        start = self.grid_index(*start_xy, planner.width)
+        if not planner.safe[start]:
             return None
+        reachable, parent, costs = self.shortest_paths(planner, start)
+        candidates = []
+        for component in self.connected_frontier_components(grid, planner):
+            if self.frontier_is_suppressed(*self.component_center_world(grid, component)):
+                continue
+            goal, _ = self.project_frontier_component_to_goal(grid, planner, component, reachable, costs)
+            if goal is not None:
+                candidates.append((goal.score, goal.index, tuple(component), goal.unknown_visible_cells))
+        # Fall back to unvisited reachable free cells, not a previously failed area.
+        if not candidates:
+            candidates = [(-costs[i] * grid.info.resolution, i, (), 0)
+                          for i in range(len(parent)) if reachable[i] and not self.visited_cells[i]
+                          and self.unvisited_goal_min_distance_m <= costs[i]*grid.info.resolution <= self.unvisited_goal_max_distance_m]
+        for score, index, cells, visible in sorted(candidates, reverse=True):
+            if index == start:
+                continue
+            x, y = index % planner.width, index // planner.width
+            world = self.grid_to_world(grid, x, y)
+            path = self.reconstruct_world_path(grid, parent, start, index)
+            if not path or self.frontier_is_suppressed(*world) or self.frontier_path_is_suppressed(path) or self.frontier_path_recently_tried(path):
+                continue
+            return FrontierTarget(*world, x, y, sum(reachable), path,
+                target_reason='frontier' if cells else 'unvisited_seen_free',
+                frontier_cells=cells, frontier_area_cells=len(cells),
+                clearance_m=planner.clearance_m[index],
+                path_length_m=costs[index]*grid.info.resolution, unknown_visible_cells=visible, score=score)
+        return None
 
-        width = grid.info.width
-        height = grid.info.height
-        start_index = self.grid_index(start[0], start[1], width)
-        if not planner.safe[start_index]:
-            nearest = self.nearest_safe_cell(planner, start[0], start[1])
-            if nearest is None:
-                self.get_logger().warn(
-                    'Frontier planner cannot find a safe start cell near the robot.',
-                    throttle_duration_sec=2.0,
-                )
-                return None
-            start_index = self.grid_index(nearest[0], nearest[1], width)
-
-        bfs_visited = bytearray(width * height)
-        parent = [-1] * (width * height)
-        path_cost_cells = [math.inf] * (width * height)
-        pending = deque([start_index])
-        bfs_visited[start_index] = 1
-        parent[start_index] = start_index
-        path_cost_cells[start_index] = 0.0
-        searched = 0
-        frontier_index = -1
-        unvisited_index = -1
-
-        while pending:
-            current = pending.popleft()
-            searched += 1
-
-            path_length_m = path_cost_cells[current] * grid.info.resolution
-            if current != start_index:
-                if self.is_frontier_cell(grid, planner, current):
-                    frontier_index = current
-                    break
-                if (
-                    unvisited_index < 0
-                    and not self.visited_cells[current]
-                    and path_length_m >= self.unvisited_goal_min_distance_m
-                    and path_length_m <= self.unvisited_goal_max_distance_m
-                ):
-                    unvisited_index = current
-
-            for neighbor in self.safe_neighbor_indices(current, planner):
-                if bfs_visited[neighbor]:
-                    continue
-                bfs_visited[neighbor] = 1
-                parent[neighbor] = current
-                step_cost = self.grid_step_cost(current, neighbor, width)
-                path_cost_cells[neighbor] = path_cost_cells[current] + step_cost
-                pending.append(neighbor)
-
-        if frontier_index >= 0:
-            target_index = frontier_index
-            target_reason = 'frontier'
-        elif unvisited_index >= 0:
-            target_index = unvisited_index
-            target_reason = 'unvisited_seen_free'
-        else:
-            return None
-
-        path = self.reconstruct_world_path(grid, parent, start_index, target_index)
-        if not path:
-            return None
-
-        target_x = target_index % width
-        target_y = target_index // width
-        target_world = self.grid_to_world(grid, target_x, target_y)
-        unknown_neighbors = self.count_unknown_neighbors(grid, target_index)
-        path_length_m = path_cost_cells[target_index] * grid.info.resolution
-        frontier_cells = (target_index,) if target_reason == 'frontier' else ()
-        return FrontierTarget(
-            x_m=target_world[0],
-            y_m=target_world[1],
-            grid_x=target_x,
-            grid_y=target_y,
-            searched_cells=searched,
-            path=path,
-            target_reason=target_reason,
-            frontier_cells=frontier_cells,
-            frontier_area_cells=1 if target_reason == 'frontier' else 0,
-            clearance_m=planner.clearance_m[target_index],
-            path_length_m=path_length_m,
-            unknown_visible_cells=unknown_neighbors,
-            score=-path_length_m,
-        )
+    @staticmethod
+    def valid_grid(grid):
+        return (grid is not None and grid.info.width > 0 and grid.info.height > 0
+                and math.isfinite(grid.info.resolution) and grid.info.resolution > 0
+                and len(grid.data) == grid.info.width * grid.info.height)
 
     def build_planner_grid(self, grid: OccupancyGrid) -> PlannerGrid:
         width = grid.info.width
@@ -3201,50 +3060,32 @@ class LidarOpenSpaceExplorer(Node):
             clearance_m=clearance_m,
         )
 
-    def clearance_distance_map(self, grid: OccupancyGrid, danger: bytearray) -> list[float]:
-        width = grid.info.width
-        height = grid.info.height
+    def clearance_distance_map(self, grid, danger):
+        # Octile distance upper-bounds Euclidean distance by at most 8.24%.
+        # Divide by that bound and deduct half a cell diagonal for occupied-cell edges.
+        width, height = grid.info.width, grid.info.height
         distances = [math.inf] * (width * height)
-        pending = []
-        for index, is_danger in enumerate(danger):
-            if is_danger:
-                distances[index] = 0.0
-                heapq.heappush(pending, (0.0, index))
-
-        if not pending:
-            return [self.max_usable_range_m] * (width * height)
-
-        while pending:
-            current_distance, current = heapq.heappop(pending)
-            if current_distance > distances[current]:
+        queue = []
+        for i, blocked in enumerate(danger):
+            if blocked:
+                distances[i] = 0.0
+                heapq.heappush(queue, (0.0, i))
+        while queue:
+            distance, index = heapq.heappop(queue)
+            if distance != distances[index]:
                 continue
-
-            current_x = current % width
-            current_y = current // width
-            for dy, dx, step_cost in (
-                (0, 1, 1.0),
-                (1, 0, 1.0),
-                (0, -1, 1.0),
-                (-1, 0, 1.0),
-                (1, 1, math.sqrt(2.0)),
-                (1, -1, math.sqrt(2.0)),
-                (-1, -1, math.sqrt(2.0)),
-                (-1, 1, math.sqrt(2.0)),
-            ):
-                nx = current_x + dx
-                ny = current_y + dy
-                if not (0 <= nx < width and 0 <= ny < height):
-                    continue
-                neighbor = self.grid_index(nx, ny, width)
-                next_distance = current_distance + step_cost
-                if next_distance < distances[neighbor]:
-                    distances[neighbor] = next_distance
-                    heapq.heappush(pending, (next_distance, neighbor))
-
-        return [
-            min(distance * grid.info.resolution, self.max_usable_range_m)
-            for distance in distances
-        ]
+            x, y = index % width, index // width
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if (dx or dy) and 0 <= x+dx < width and 0 <= y+dy < height:
+                        neighbor = self.grid_index(x+dx, y+dy, width)
+                        candidate = distance + math.hypot(dx, dy)
+                        if candidate < distances[neighbor]:
+                            distances[neighbor] = candidate
+                            heapq.heappush(queue, (candidate, neighbor))
+        scale = grid.info.resolution
+        return [max(0.0, min(self.max_usable_range_m, d*scale/1.083 - scale/math.sqrt(2)))
+                for d in distances]
 
     def connected_frontier_components(
         self,
@@ -3369,25 +3210,8 @@ class LidarOpenSpaceExplorer(Node):
 
         return None, 'rejected: projection attempts exhausted'
 
-    def reachable_goal_parent(
-        self,
-        index: int,
-        planner: PlannerGrid,
-        reachable: bytearray,
-    ) -> int:
-        if reachable[index] and planner.path_safe[index]:
-            return index
-
-        best_neighbor = -1
-        best_clearance = -math.inf
-        for neighbor in self.cardinal_neighbor_indices(index, planner.width, planner.height):
-            if not reachable[neighbor] or not planner.path_safe[neighbor]:
-                continue
-            clearance = planner.clearance_m[neighbor]
-            if clearance > best_clearance:
-                best_clearance = clearance
-                best_neighbor = neighbor
-        return best_neighbor
+    def reachable_goal_parent(self, index, planner, reachable):
+        return index if reachable[index] and planner.path_safe[index] else -1
 
     def count_visible_unknown_cells(
         self,
@@ -3557,48 +3381,51 @@ class LidarOpenSpaceExplorer(Node):
                     pending.append(neighbor)
         return None
 
-    def reconstruct_world_path(
-        self,
-        grid: OccupancyGrid,
-        parent: list[int],
-        start_index: int,
-        goal_index: int,
-    ):
-        path_indices = []
-        current = goal_index
-        while current != start_index and current >= 0:
-            path_indices.append(current)
+    def reconstruct_world_path(self, grid, parent, start_index, goal_index):
+        indices, current = [], goal_index
+        while current != start_index and 0 <= current < len(parent) and len(indices) < len(parent):
+            indices.append(current)
             current = parent[current]
-        path_indices.reverse()
-
-        if not path_indices:
-            goal_x = goal_index % grid.info.width
-            goal_y = goal_index // grid.info.width
-            return (self.grid_to_world(grid, goal_x, goal_y),)
-
-        waypoints = []
-        last_waypoint = None
-        for index in path_indices:
-            grid_x = index % grid.info.width
-            grid_y = index // grid.info.width
-            world = self.grid_to_world(grid, grid_x, grid_y)
-            if last_waypoint is None:
+        if current != start_index:
+            return ()
+        indices.reverse()
+        # Retain every corner; straight runs are sampled at the configured spacing.
+        waypoints, last, direction = [], start_index, None
+        width = grid.info.width
+        for index in indices:
+            delta = index % width - last % width, index // width - last // width
+            if direction is not None and delta != direction:
+                point = self.grid_to_world(grid, last % width, last // width)
+                if not waypoints or waypoints[-1] != point:
+                    waypoints.append(point)
+            world = self.grid_to_world(grid, index % width, index // width)
+            if not waypoints or math.dist(world, waypoints[-1]) >= self.frontier_waypoint_spacing_m:
                 waypoints.append(world)
-                last_waypoint = world
-                continue
-
-            if math.hypot(world[0] - last_waypoint[0], world[1] - last_waypoint[1]) >= (
-                self.frontier_waypoint_spacing_m
-            ):
-                waypoints.append(world)
-                last_waypoint = world
-
-        final_x = goal_index % grid.info.width
-        final_y = goal_index // grid.info.width
-        final_world = self.grid_to_world(grid, final_x, final_y)
-        if not waypoints or waypoints[-1] != final_world:
-            waypoints.append(final_world)
+            last, direction = index, delta
+        final = self.grid_to_world(grid, goal_index % width, goal_index // width)
+        if not waypoints or waypoints[-1] != final:
+            waypoints.append(final)
         return tuple(waypoints)
+
+    def path_segment_safe(self, waypoint):
+        grid = self.latest_map
+        pose = self.robot_pose_in_map()
+        if not self.valid_grid(grid) or pose is None:
+            return False
+        planner = self.planner_for_map(grid)
+        samples = max(1, math.ceil(math.dist(pose[:2], waypoint) / (grid.info.resolution / 4)))
+        previous = None
+        for i in range(samples + 1):
+            point = tuple(a + (b-a)*i/samples for a,b in zip(pose[:2],waypoint))
+            cell = self.world_to_grid(grid, *point)
+            if cell is None:
+                return False
+            index = self.grid_index(*cell, planner.width)
+            if not planner.safe[index] or (previous is not None and previous != index
+                    and index not in self.safe_neighbor_indices(previous, planner)):
+                return False
+            previous = index
+        return True
 
     def is_frontier_cell(self, grid: OccupancyGrid, planner: PlannerGrid, index: int) -> bool:
         if not planner.safe[index]:
@@ -3666,22 +3493,23 @@ class LidarOpenSpaceExplorer(Node):
     def grid_index(self, x_value: int, y_value: int, width: int) -> int:
         return y_value * width + x_value
 
-    def world_to_grid(self, grid: OccupancyGrid, x_m: float, y_m: float):
-        origin = grid.info.origin.position
-        resolution = grid.info.resolution
-        grid_x = int((x_m - origin.x) / resolution)
-        grid_y = int((y_m - origin.y) / resolution)
-        if 0 <= grid_x < grid.info.width and 0 <= grid_y < grid.info.height:
-            return grid_x, grid_y
-        return None
+    def world_to_grid(self, grid, x_m, y_m):
+        origin = grid.info.origin
+        q = origin.orientation
+        yaw = quaternion_to_yaw(q.x, q.y, q.z, q.w)
+        dx, dy = x_m - origin.position.x, y_m - origin.position.y
+        c, sn = math.cos(yaw), math.sin(yaw)
+        x = math.floor((c*dx + sn*dy) / grid.info.resolution)
+        y = math.floor((-sn*dx + c*dy) / grid.info.resolution)
+        return (x, y) if 0 <= x < grid.info.width and 0 <= y < grid.info.height else None
 
-    def grid_to_world(self, grid: OccupancyGrid, grid_x: int, grid_y: int):
-        origin = grid.info.origin.position
-        resolution = grid.info.resolution
-        return (
-            origin.x + (grid_x + 0.5) * resolution,
-            origin.y + (grid_y + 0.5) * resolution,
-        )
+    def grid_to_world(self, grid, grid_x, grid_y):
+        origin = grid.info.origin
+        q = origin.orientation
+        yaw = quaternion_to_yaw(q.x, q.y, q.z, q.w)
+        x, y = (grid_x + 0.5)*grid.info.resolution, (grid_y + 0.5)*grid.info.resolution
+        return (origin.position.x + math.cos(yaw)*x - math.sin(yaw)*y,
+                origin.position.y + math.sin(yaw)*x + math.cos(yaw)*y)
 
     def scan_angle_to_body_angle(self, scan: LaserScan, scan_angle_rad: float) -> float:
         if not self.use_tf_for_scan_frame:
@@ -3758,7 +3586,7 @@ class LidarOpenSpaceExplorer(Node):
 
         clearance_angle = self.clearance_angle(scan, ranges, angle_rad)
         mean_range = min(mean_range, self.max_usable_range_m)
-        forward_bias = max(0.0, math.cos(angle_rad))
+        forward_bias = max(0.0, math.cos(self.scan_angle_to_body_angle(scan, angle_rad)))
         score = (
             self.distance_weight * mean_range
             + self.clearance_angle_weight * clearance_angle
@@ -3822,11 +3650,11 @@ class LidarOpenSpaceExplorer(Node):
         if math.isnan(value):
             return None
         if math.isinf(value):
-            return self.max_usable_range_m if value > 0.0 else None
+            return min(range_max, self.max_usable_range_m) if value > 0.0 else None
         if value < range_min:
             return None
         if value > range_max:
-            return min(range_max, self.max_usable_range_m)
+            return None
         return min(value, self.max_usable_range_m)
 
 

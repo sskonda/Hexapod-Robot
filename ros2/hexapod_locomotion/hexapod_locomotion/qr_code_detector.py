@@ -2,6 +2,7 @@
 
 """Decode QR codes from a camera image stream and publish their text."""
 
+import json
 import time
 from typing import List, Sequence, Tuple
 
@@ -11,7 +12,7 @@ import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
 
@@ -24,6 +25,8 @@ class QrCodeDetectorNode(Node):
 
         self.declare_parameter('image_topic', '/image_raw')
         self.declare_parameter('text_topic', '/qr_code/text')
+        self.declare_parameter('camera_info_topic', '/camera_info')
+        self.declare_parameter('observation_topic', '/qr_code/observation')
         self.declare_parameter('seen_text_topic', '')
         self.declare_parameter('annotated_image_topic', '/qr_code/image')
         self.declare_parameter('publish_annotated_image', True)
@@ -96,6 +99,11 @@ class QrCodeDetectorNode(Node):
             qos_profile_sensor_data,
         )
         self.text_pub = self.create_publisher(String, text_topic, qos_depth)
+        self.camera_info = None
+        self.create_subscription(CameraInfo, self.get_parameter('camera_info_topic').value,
+                                 self.camera_info_callback, qos_profile_sensor_data)
+        self.observation_pub = self.create_publisher(
+            String, self.get_parameter('observation_topic').value, qos_depth)
         self.seen_text_pub = None
         if seen_text_topic:
             self.seen_text_pub = self.create_publisher(
@@ -155,6 +163,9 @@ class QrCodeDetectorNode(Node):
 
         decoded_texts, polygons = self._decode_qr_codes(frame)
         texts_to_publish = [text for text in decoded_texts if text]
+        for text, polygon in zip(decoded_texts, polygons):
+            if text:
+                self.publish_observation(msg, text, polygon)
 
         if texts_to_publish:
             self.decoded_qr_count += len(texts_to_publish)
@@ -187,6 +198,32 @@ class QrCodeDetectorNode(Node):
             out_msg = self.bridge.cv2_to_imgmsg(output_frame, encoding=output_encoding)
             out_msg.header = msg.header
             self.image_pub.publish(out_msg)
+
+    def camera_info_callback(self, msg):
+        self.camera_info = msg
+
+    def publish_observation(self, image, text, polygon):
+        info = self.camera_info
+        if (info is None or len(polygon) != 4 or info.k[0] <= 0 or info.k[4] <= 0
+                or info.header.frame_id != image.header.frame_id
+                or (info.width, info.height) != (image.width, image.height)
+                or info.distortion_model not in ('plumb_bob', 'rational_polynomial', '')):
+            return
+        try:
+            center = np.mean(polygon, axis=0).reshape(1, 1, 2).astype(float)
+            ray = cv2.undistortPoints(center, np.array(info.k).reshape(3, 3),
+                                      np.array(info.d) if len(info.d) else None).ravel()
+            if not np.isfinite(ray).all():
+                return
+            stamp = image.header.stamp
+            self.observation_pub.publish(String(data=json.dumps({
+                'text': text, 'frame_id': image.header.frame_id,
+                'stamp_ns': stamp.sec * 10**9 + stamp.nanosec,
+                'ray': [float(ray[0]), float(ray[1]), 1.0],
+            })))
+        except (ValueError, cv2.error):
+            self.get_logger().warn('Invalid camera calibration; skipping QR localization.',
+                                   throttle_duration_sec=2.0)
 
     def _decode_qr_codes(self, frame) -> Tuple[List[str], List[List[Point]]]:
         try:

@@ -84,20 +84,20 @@ def restrict_value(value, min_value, max_value):
 
 
 def coordinate_to_angle(x, y, z, l1=33.0, l2=90.0, l3=110.0):
+    if not all(math.isfinite(v) for v in (x, y, z)):
+        raise ValueError('Non-finite foot coordinate')
     a = math.pi / 2 - math.atan2(z, y)
     x_4 = l1 * math.sin(a)
     x_5 = l1 * math.cos(a)
     l23 = math.sqrt((z - x_5) ** 2 + (y - x_4) ** 2 + x ** 2)
+    if not abs(l2 - l3) <= l23 <= l2 + l3:
+        raise ValueError('Foot outside femur/tibia workspace')
     w = restrict_value(x / l23, -1.0, 1.0)
     v = restrict_value((l2 * l2 + l23 * l23 - l3 * l3) / (2 * l2 * l23), -1.0, 1.0)
     u = restrict_value((l2 ** 2 + l3 ** 2 - l23 ** 2) / (2 * l3 * l2), -1.0, 1.0)
-    b = math.asin(round(w, 2)) - math.acos(round(v, 2))
-    c = math.pi - math.acos(round(u, 2))
-    return (
-        round(math.degrees(a)),
-        round(math.degrees(b)),
-        round(math.degrees(c)),
-    )
+    b = math.asin(w) - math.acos(v)
+    c = math.pi - math.acos(u)
+    return tuple(math.degrees(angle) for angle in (a, b, c))
 
 
 def neutral_ik_angles():
@@ -107,6 +107,8 @@ def neutral_ik_angles():
 
 def servo_angles_from_leg_coordinates(leg_index: int, coordinates):
     x, y, z = coordinates
+    if not 90.0 <= math.hypot(x, y, z) <= 248.0:
+        raise ValueError('Foot outside conservative mechanical envelope')
     coxa, femur, tibia = coordinate_to_angle(-float(z), float(x), float(y))
 
     if leg_index < 3:
@@ -116,11 +118,10 @@ def servo_angles_from_leg_coordinates(leg_index: int, coordinates):
         servo_femur = 90.0 + femur
         servo_tibia = 180.0 - tibia
 
-    return {
-        'coxa': clamp_angle(coxa),
-        'femur': clamp_angle(servo_femur),
-        'tibia': clamp_angle(servo_tibia),
-    }
+    angles = (coxa, servo_femur, servo_tibia)
+    if not all(0.0 <= angle <= 180.0 for angle in angles):
+        raise ValueError('Joint outside nominal range')
+    return dict(zip(('coxa', 'femur', 'tibia'), angles))
 
 
 def offsets_from_leg_coordinates(leg_coordinates):

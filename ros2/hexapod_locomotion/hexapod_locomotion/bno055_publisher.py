@@ -46,7 +46,7 @@ def vector_is_valid(values, expected_length):
     return (
         values is not None
         and len(values) == expected_length
-        and all(value is not None for value in values)
+        and all(value is not None and math.isfinite(float(value)) for value in values)
     )
 
 
@@ -999,6 +999,8 @@ class BNO055Publisher(Node):
             min_mag=self.min_mag_calibration_for_fused_yaw,
             ignore_sys_after_lock=self.ignore_sys_calibration_after_fused_yaw_lock,
         )
+        magnetic_plausible = 15e-6 <= self.last_mag_norm_t <= 80e-6
+        yaw_healthy = yaw_healthy and magnetic_plausible
         yaw_source = 'fused_ndof' if self.mode_name == 'NDOF_MODE' else 'fused_bno055'
         yaw_reason = (
             'calibration_healthy'
@@ -1013,6 +1015,8 @@ class BNO055Publisher(Node):
                 ignore_sys_after_lock=self.ignore_sys_calibration_after_fused_yaw_lock,
             )
         )
+        if not magnetic_plausible:
+            yaw_reason = 'magnetic_field_out_of_range'
         yaw_is_absolute = False
         yaw_trusted = False
         yaw_covariance = self.relative_yaw_covariance
@@ -1026,9 +1030,9 @@ class BNO055Publisher(Node):
                 )
             self._log_startup_status(measurement_time, accel, gyro)
         elif yaw_healthy:
-            yaw_is_absolute = True
-            yaw_trusted = True
-            yaw_covariance = self.absolute_yaw_covariance
+            yaw_is_absolute = self.mode_name in {'NDOF_MODE', 'NDOF_FMC_OFF_MODE', 'COMPASS_MODE'}
+            yaw_trusted = yaw_is_absolute
+            yaw_covariance = self.absolute_yaw_covariance if yaw_trusted else self.relative_yaw_covariance
             if self.use_fused_orientation:
                 self.fused_yaw_reference_locked = True
 
@@ -1064,11 +1068,7 @@ class BNO055Publisher(Node):
                 )
                 self.last_orientation_published = True
         else:
-            filtered_yaw_rad = self.yaw_filter.predict(
-                gyro[2],
-                dt,
-                fallback_yaw_rad=measured_yaw_rad,
-            )
+            filtered_yaw_rad = self.yaw_filter.peek_prediction(gyro[2], dt, measured_yaw_rad)
             yaw_source = 'gyro_only'
             yaw_reason = 'startup_settle' if not startup_ready else 'mag_unavailable'
             yaw_is_absolute = False
@@ -1077,8 +1077,8 @@ class BNO055Publisher(Node):
 
             if not startup_ready:
                 pass
-            elif measured_yaw_rad is None:
-                yaw_reason = 'mag_unavailable'
+            elif measured_yaw_rad is None or not magnetic_plausible:
+                yaw_reason = 'mag_unavailable_or_distorted'
             else:
                 mag_accepted, yaw_reason, mag_innovation_rad = self._mag_yaw_is_acceptable(
                     accel,
@@ -1101,6 +1101,9 @@ class BNO055Publisher(Node):
                     yaw_is_absolute = True
                     yaw_trusted = True
                     yaw_covariance = self.absolute_yaw_covariance
+
+            if not yaw_trusted:
+                filtered_yaw_rad = self.yaw_filter.predict(gyro[2], dt, measured_yaw_rad)
 
             roll_pitch = roll_pitch_from_accel(accel)
             if roll_pitch is None:
@@ -1171,7 +1174,11 @@ class BNO055Publisher(Node):
             or measurement_time - self.last_calibration_read_monotonic
             >= self.calibration_status_period_sec
         ):
-            self.last_calibration_status = self.sensor.read_calibration_status()
+            try:
+                self.last_calibration_status = self.sensor.read_calibration_status()
+            except Exception as exc:
+                self.last_calibration_status = (0, 0, 0, 0)
+                self._warn_throttled(f'BNO055 calibration status unavailable: {exc}')
             self.last_calibration_read_monotonic = measurement_time
 
         return self.last_calibration_status

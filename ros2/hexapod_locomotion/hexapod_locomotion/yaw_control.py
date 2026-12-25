@@ -37,6 +37,23 @@ def quaternion_from_euler(roll_rad, pitch_rad, yaw_rad):
     )
 
 
+def quaternion_conjugate(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def quaternion_multiply(a, b):
+    x, y, z, w = a
+    i, j, k, r = b
+    return (w*i + x*r + y*k - z*j, w*j - x*k + y*r + z*i,
+            w*k + x*j - y*i + z*r, w*r - x*i - y*j - z*k)
+
+
+def rotate_vector_by_quaternion(v, q):
+    return quaternion_multiply(
+        quaternion_multiply(q, (*v, 0.0)), quaternion_conjugate(q)
+    )[:3]
+
+
 def quaternion_to_yaw(x_value, y_value, z_value, w_value):
     siny_cosp = 2.0 * (float(w_value) * float(z_value) + float(x_value) * float(y_value))
     cosy_cosp = 1.0 - 2.0 * (

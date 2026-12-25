@@ -19,11 +19,15 @@ from .gait_math import (
     DEFAULT_TRIPOD_PLANAR_TRAVEL_SCALE,
     cycle_planar_travel_from_deltas,
     tripod_points_for_phase,
+    wave_points_for_phase,
 )
 from .kalman_filter import AngleKalmanFilter
 from .yaw_control import (
     clamp,
     compute_heading_hold_pid,
+    quaternion_conjugate,
+    quaternion_multiply,
+    rotate_vector_by_quaternion,
     quaternion_from_euler,
     quaternion_normalize,
     quaternion_to_yaw,
@@ -44,15 +48,12 @@ BASE_FOOTPOINTS = [
 LEG_MOUNT_ANGLES_DEG = [54.0, 0.0, -54.0, -126.0, 180.0, 126.0]
 LEG_X_OFFSETS_MM = [94.0, 85.0, 94.0, 94.0, 85.0, 94.0]
 LEG_Z_OFFSET_MM = 50.0
-WAVE_SEQUENCE = [5, 2, 1, 0, 3, 4]
 
 
 @dataclass
 class GaitCycleState:
     gait_name: str
     total_steps: int
-    lift_step_mm: float
-    planar_delta_mm: list
     cycle_planar_travel_mm: list
     baseline_points: list
     points: list
@@ -109,12 +110,16 @@ class LocomotionNode(Node):
         super().__init__('locomotion')
 
         self.declare_parameter('use_imu', False)
+        self.declare_parameter('imu_timeout_sec', 0.25)
+        for axis in ('roll', 'pitch', 'yaw'):
+            self.declare_parameter('imu_' + axis, 0.0)
         self.declare_parameter('balance_gain', 0.1)
         self.declare_parameter('gait', 'tripod')
         self.declare_parameter('control_rate_hz', 50.0)
         self.declare_parameter('command_timeout_sec', 0.5)
         self.declare_parameter('default_body_height_mm', -25.0)
         self.declare_parameter('step_height_mm', 40.0)
+        self.declare_parameter('max_foot_speed_mm_s', 200.0)
         self.declare_parameter(
             'tripod_planar_travel_scale',
             DEFAULT_TRIPOD_PLANAR_TRAVEL_SCALE,
@@ -163,6 +168,7 @@ class LocomotionNode(Node):
         self.command_timeout_sec = max(0.0, float(self.get_parameter('command_timeout_sec').value))
         self.default_body_height_mm = float(self.get_parameter('default_body_height_mm').value)
         self.step_height_mm = max(1.0, float(self.get_parameter('step_height_mm').value))
+        self.max_foot_speed_mm_s = max(1.0, float(self.get_parameter('max_foot_speed_mm_s').value))
         self.tripod_planar_travel_scale = max(
             0.1,
             float(self.get_parameter('tripod_planar_travel_scale').value),
@@ -237,9 +243,12 @@ class LocomotionNode(Node):
         self.imu_orientation_quaternion = None
         self.roll_filter = AngleKalmanFilter()
         self.pitch_filter = AngleKalmanFilter()
+        self.imu_timeout_sec = max(0.05, float(self.get_parameter('imu_timeout_sec').value))
+        self.imu_to_base_quaternion = quaternion_from_euler(
+            *(float(self.get_parameter('imu_' + axis).value) for axis in ('roll', 'pitch', 'yaw'))
+        )
         self.last_imu_stamp = None
         self.last_imu_update_monotonic = None
-        self.last_heading_update_monotonic = None
         self.heading_hold_target_rad = None
         self.heading_integral_state = 0.0
         self.heading_hold_grace_until_monotonic = 0.0
@@ -250,7 +259,8 @@ class LocomotionNode(Node):
         self.last_heading_hold_step = None
         self.last_heading_hold_correction_rad_s = 0.0
         self.gait_state = None
-
+        self.last_points = None
+        self.last_control_ns = self.get_clock().now().nanoseconds
         self.odom_x_m = 0.0
         self.odom_y_m = 0.0
         self.odom_theta_rad = 0.0
@@ -287,7 +297,7 @@ class LocomotionNode(Node):
         if self.use_imu:
             self.imu_subscription = self.create_subscription(
                 Imu,
-                'imu/data_raw',
+                '/imu/data_raw',
                 self.imu_callback,
                 10,
             )
@@ -382,19 +392,6 @@ class LocomotionNode(Node):
                     -self.yaw_integrator_limit,
                     self.yaw_integrator_limit,
                 )
-            elif parameter.name == 'yaw_integrator_limit':
-                value = float(parameter.value)
-                if value < 0.0:
-                    return SetParametersResult(
-                        successful=False,
-                        reason='yaw_integrator_limit must be non-negative.',
-                    )
-                self.yaw_integrator_limit = value
-                self.heading_integral_state = clamp(
-                    self.heading_integral_state,
-                    -self.yaw_integrator_limit,
-                    self.yaw_integrator_limit,
-                )
                 changed_fields.append(
                     f'yaw_integrator_limit={self.yaw_integrator_limit:.3f}'
                 )
@@ -445,22 +442,32 @@ class LocomotionNode(Node):
         return SetParametersResult(successful=True)
 
     def cmd_vel_callback(self, msg: Twist):
+        if not all(math.isfinite(v) for v in (msg.linear.x, msg.linear.y, msg.angular.z)):
+            self.cmd_linear_x_mps = self.cmd_linear_y_mps = self.cmd_yaw_rate_rad_s = 0.0
+            return
         self.cmd_linear_x_mps = clamp(msg.linear.x, -self.max_linear_speed_mps, self.max_linear_speed_mps)
         self.cmd_linear_y_mps = clamp(msg.linear.y, -self.max_lateral_speed_mps, self.max_lateral_speed_mps)
         self.cmd_yaw_rate_rad_s = clamp(msg.angular.z, -self.max_yaw_rate_rad_s, self.max_yaw_rate_rad_s)
         self.last_motion_cmd_time = self.get_clock().now()
 
     def body_pose_callback(self, msg: Vector3):
+        if not all(math.isfinite(v) for v in (msg.x, msg.y, msg.z)):
+            return
         self.body_pose_deg[0] = clamp(msg.x, -self.max_roll_deg, self.max_roll_deg)
         self.body_pose_deg[1] = clamp(msg.y, -self.max_pitch_deg, self.max_pitch_deg)
         self.body_pose_deg[2] = clamp(msg.z, -self.max_yaw_deg, self.max_yaw_deg)
 
     def body_shift_callback(self, msg: Vector3):
+        if not all(math.isfinite(v) for v in (msg.x, msg.y, msg.z)):
+            return
         self.body_shift_mm[0] = clamp(msg.x, -self.max_body_x_shift_mm, self.max_body_x_shift_mm)
         self.body_shift_mm[1] = clamp(msg.y, -self.max_body_y_shift_mm, self.max_body_y_shift_mm)
         self.body_shift_mm[2] = clamp(msg.z, -self.max_body_z_shift_mm, self.max_body_z_shift_mm)
 
     def imu_callback(self, msg: Imu):
+        stamp_ns = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        if not 0 <= (self.get_clock().now().nanoseconds - stamp_ns)*1e-9 <= self.imu_timeout_sec:
+            return
         accel_base = rotate_vector_by_quaternion(
             (
                 msg.linear_acceleration.x,
@@ -478,6 +485,8 @@ class LocomotionNode(Node):
             self.imu_to_base_quaternion,
         )
 
+        if not all(math.isfinite(v) for v in (*accel_base, *gyro_base)):
+            return
         accel_roll = math.degrees(math.atan2(accel_base[1], accel_base[2]))
         accel_pitch = math.degrees(
             math.atan2(-accel_base[0], math.sqrt(accel_base[1] * accel_base[1] + accel_base[2] * accel_base[2]))
@@ -492,7 +501,9 @@ class LocomotionNode(Node):
                 msg.header.stamp.sec - self.last_imu_stamp.sec
                 + (msg.header.stamp.nanosec - self.last_imu_stamp.nanosec) * 1e-9
             )
-            dt = max(1e-4, min(dt, 1.0))
+            if dt <= 0.0:
+                return
+            dt = min(dt, self.imu_timeout_sec)
         self.last_imu_stamp = msg.header.stamp
         self.last_imu_update_monotonic = time.monotonic()
 
@@ -503,6 +514,9 @@ class LocomotionNode(Node):
         orientation_covariance = msg.orientation_covariance
         orientation_available = (
             orientation_covariance[0] >= 0.0
+            and all(math.isfinite(value) for value in (
+                msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w
+            ))
             and any(abs(value) > 1e-6 for value in (
                 msg.orientation.x,
                 msg.orientation.y,
@@ -517,19 +531,10 @@ class LocomotionNode(Node):
                 msg.orientation.z,
                 msg.orientation.w,
             ))
-            self.imu_yaw_rad = quaternion_to_yaw(
-                *self.imu_orientation_quaternion,
+            self.imu_orientation_quaternion = quaternion_multiply(
+                self.imu_orientation_quaternion, quaternion_conjugate(self.imu_to_base_quaternion)
             )
-            base_orientation_quaternion = quaternion_multiply(
-                orientation_quaternion,
-                self.imu_to_base_quaternion,
-            )
-            self.imu_yaw_rad = quaternion_to_yaw(
-                base_orientation_quaternion[0],
-                base_orientation_quaternion[1],
-                base_orientation_quaternion[2],
-                base_orientation_quaternion[3],
-            )
+            self.imu_yaw_rad = quaternion_to_yaw(*self.imu_orientation_quaternion)
             self.imu_yaw_valid = True
             self.imu_yaw_covariance_rad2 = (
                 float(orientation_covariance[8])
@@ -547,46 +552,53 @@ class LocomotionNode(Node):
             self.imu_orientation_quaternion = None
 
     def control_loop(self):
-        stance_points = self.calculate_stance_points()
-        motion = self.active_motion_command()
-
+        now_ns = self.get_clock().now().nanoseconds
+        dt = (now_ns - self.last_control_ns) * 1e-9
+        self.last_control_ns = now_ns
+        if dt <= 0.0 or dt > 0.1:
+            self.gait_state = None
+            return
+        stance = self.calculate_stance_points()
+        motion = self.active_motion_command(dt)
         if self.motion_is_zero(motion):
             self.gait_state = None
-            self.publish_points(stance_points)
+            target = stance
         else:
             if self.gait_state is None or self.gait_state.step_index >= self.gait_state.total_steps:
-                self.gait_state = self.start_gait_cycle(stance_points, motion)
-
+                self.gait_state = self.start_gait_cycle(stance, motion)
             if self.gait_state is None:
-                self.publish_points(stance_points)
+                target = stance
             else:
                 self.advance_gait_cycle(self.gait_state)
-                self.publish_points(self.gait_state.points)
-
-        self._publish_odometry()
+                target = self.gait_state.points
+        # Limit each foot displacement, including transitions from/to neutral.
+        previous = self.last_points or stance
+        limit = self.max_foot_speed_mm_s * dt
+        points = []
+        limited = False
+        for old, goal in zip(previous, target):
+            distance = math.dist(old, goal)
+            ratio = min(1.0, limit / distance) if distance else 1.0
+            limited |= ratio < 1.0
+            points.append([a + ratio * (b - a) for a, b in zip(old, goal)])
+        valid = self.publish_points(points)
+        if valid:
+            self.last_points = points
+        else:
+            self.gait_state = None
+        self._publish_odometry(dt, valid and not limited)
         if self.publish_yaw_hold_diagnostics:
             self._publish_yaw_hold_diagnostics(motion)
 
-    def _publish_odometry(self):
-        dt = 1.0 / self.control_rate_hz
-
-        if self.gait_state is not None:
-            vx = self.gait_state.odom_vx_mps
-            vy = self.gait_state.odom_vy_mps
-            vtheta = self.gait_state.odom_vtheta_rps
-        else:
-            vx = vy = vtheta = 0.0
-
-        heading_rate = vtheta
-        if self.use_imu and self.use_imu_for_odom:
-            yaw_available, yaw_rad, yaw_rate_rps = self._active_yaw_estimate()
-            heading_rate = yaw_rate_rps
-            if yaw_available:
-                self.odom_theta_rad = yaw_rad
-            else:
-                self.odom_theta_rad = normalize_angle(self.odom_theta_rad + heading_rate * dt)
-        else:
-            self.odom_theta_rad = normalize_angle(self.odom_theta_rad + heading_rate * dt)
+    def _publish_odometry(self, dt, executed):
+        gait = self.gait_state if executed else None
+        vx = gait.odom_vx_mps if gait else 0.0
+        vy = gait.odom_vy_mps if gait else 0.0
+        heading_rate = gait.odom_vtheta_rps if gait else 0.0
+        # Relative gyro integration avoids jumps when magnetic yaw becomes trusted.
+        if self.use_imu and self.use_imu_for_odom and self.imu_is_fresh():
+            heading_rate = self.imu_yaw_rate_rps
+        self.odom_theta_rad = normalize_angle(self.odom_theta_rad + heading_rate * dt)
 
         cos_h = math.cos(self.odom_theta_rad)
         sin_h = math.sin(self.odom_theta_rad)
@@ -601,8 +613,8 @@ class LocomotionNode(Node):
         msg.pose.pose.position.y = self.odom_y_m
         msg.pose.pose.orientation.z = math.sin(self.odom_theta_rad / 2.0)
         msg.pose.pose.orientation.w = math.cos(self.odom_theta_rad / 2.0)
-        msg.pose.covariance[0] = 0.04
-        msg.pose.covariance[7] = 0.04
+        msg.pose.covariance[0] = 0.04 if executed else 1e3
+        msg.pose.covariance[7] = 0.04 if executed else 1e3
         msg.pose.covariance[14] = 1e6
         msg.pose.covariance[21] = 1e6
         msg.pose.covariance[28] = 1e6
@@ -610,8 +622,8 @@ class LocomotionNode(Node):
         msg.twist.twist.linear.x = vx
         msg.twist.twist.linear.y = vy
         msg.twist.twist.angular.z = heading_rate
-        msg.twist.covariance[0] = 0.02
-        msg.twist.covariance[7] = 0.02
+        msg.twist.covariance[0] = 0.02 if executed else 1e3
+        msg.twist.covariance[7] = 0.02 if executed else 1e3
         msg.twist.covariance[14] = 1e6
         msg.twist.covariance[21] = 1e6
         msg.twist.covariance[28] = 1e6
@@ -640,70 +652,47 @@ class LocomotionNode(Node):
         self.last_heading_p_term = 0.0
         self.last_heading_i_term = 0.0
         self.last_heading_allowed = False
-        self.last_heading_reason = reason
+        self.last_heading_hold_reason = reason
 
-    def _update_spin_fault(self, translating, yaw_command_zero):
-        if self.spin_fault_active:
-            if not translating:
-                self.spin_fault_active = False
-                self.spin_fault_accumulated_time_sec = 0.0
-                self.get_logger().info('Spin fault cleared after motion command was released.')
-            return
-
-        if (
-            not translating
-            or not yaw_command_zero
-            or not self.yaw_rate_measurement_is_fresh()
-            or self.yaw_rate_fault_threshold_rad_s <= 0.0
-            or self.yaw_rate_fault_time_sec <= 0.0
-        ):
-            self.spin_fault_accumulated_time_sec = 0.0
-            return
-
-        if abs(self.imu_yaw_rate_rps) >= self.yaw_rate_fault_threshold_rad_s:
-            self.spin_fault_accumulated_time_sec += 1.0 / self.control_rate_hz
-            if self.spin_fault_accumulated_time_sec >= self.yaw_rate_fault_time_sec:
-                self.spin_fault_active = True
-                self.spin_fault_accumulated_time_sec = self.yaw_rate_fault_time_sec
-                self._reset_heading_hold_state('spin_fault')
-                self.get_logger().error(
-                    'Spin fault detected: commanded yaw is near zero, but measured yaw rate '
-                    f'is {self.imu_yaw_rate_rps:.3f} rad/s for '
-                    f'{self.spin_fault_accumulated_time_sec:.2f} s. '
-                    'Stopping locomotion output until motion command is released.'
-                )
-        else:
-            self.spin_fault_accumulated_time_sec = 0.0
-
-    def active_motion_command(self):
-        age_sec = (self.get_clock().now() - self.last_motion_cmd_time).nanoseconds / 1e9
+    def active_motion_command(self, dt):
         self.last_heading_hold_mode = 'idle'
         self.last_heading_hold_reason = 'no_motion_command'
         self.last_heading_hold_step = None
         self.last_heading_hold_correction_rad_s = 0.0
-
-        if age_sec > self.command_timeout_sec:
+        age = (self.get_clock().now() - self.last_motion_cmd_time).nanoseconds / 1e9
+        if not 0 <= age <= self.command_timeout_sec:
             self._reset_heading_hold_state('command_timeout')
-            self.last_heading_hold_reason = 'command_timeout'
             return 0.0, 0.0, 0.0
+        x, y, yaw = self.cmd_linear_x_mps, self.cmd_linear_y_mps, self.cmd_yaw_rate_rad_s
+        trusted, heading, rate = self._active_yaw_estimate()
+        if (not self.use_imu or not trusted or abs(yaw) > 1e-6
+                or abs(x) + abs(y) < 1e-6 or not (self.yaw_kp or self.yaw_ki or self.yaw_kd)):
+            self._reset_heading_hold_state('pass_through')
+            self.last_heading_hold_mode = 'manual_yaw' if abs(yaw) > 1e-6 else 'open_loop'
+            return x, y, yaw
+        if self.heading_hold_target_rad is None:
+            self.heading_hold_target_rad = heading
+        step = compute_heading_hold_pid(
+            self.heading_hold_target_rad, heading, rate, self.heading_integral_state, dt,
+            self.yaw_kp, self.yaw_ki, self.yaw_kd, self.yaw_deadband_rad,
+            self.yaw_integrator_limit, self.max_yaw_rate_rad_s * 0.3,
+        )
+        if step.integral_should_update:
+            self.heading_integral_state = step.integral_candidate
+        self.last_heading_hold_step = step
+        self.last_heading_hold_mode = 'tracking'
+        self.last_heading_hold_reason = 'yaw_trusted'
+        self.last_heading_hold_correction_rad_s = step.correction
+        return x, y, step.correction
 
-        linear_x = self.cmd_linear_x_mps
-        linear_y = self.cmd_linear_y_mps
-        yaw_rate = self.cmd_yaw_rate_rad_s
-        self._reset_heading_hold_state('pass_through_command')
-        if abs(yaw_rate) >= 1e-6:
-            self.last_heading_hold_mode = 'manual_yaw'
-            self.last_heading_hold_reason = 'manual_yaw_command'
-        elif abs(linear_x) > 1e-6 or abs(linear_y) > 1e-6:
-            self.last_heading_hold_mode = 'open_loop'
-            self.last_heading_hold_reason = 'pass_through_translation'
-        return linear_x, linear_y, yaw_rate
+    def imu_is_fresh(self):
+        return (self.last_imu_update_monotonic is not None
+                and time.monotonic() - self.last_imu_update_monotonic <= self.imu_timeout_sec)
 
     def _active_yaw_estimate(self):
-        if self.imu_yaw_valid and self.imu_yaw_trusted:
-            return True, self.imu_yaw_rad, self.imu_yaw_rate_rps
-
-        return False, 0.0, self.imu_yaw_rate_rps
+        fresh = self.imu_is_fresh()
+        return (fresh and self.imu_yaw_valid and self.imu_yaw_trusted,
+                self.imu_yaw_rad, self.imu_yaw_rate_rps if fresh else 0.0)
 
     def _heading_reference_quaternion(self):
         if self.heading_hold_target_rad is None:
@@ -917,7 +906,7 @@ class LocomotionNode(Node):
         pitch_deg = self.body_pose_deg[1]
         yaw_deg = self.body_pose_deg[2]
 
-        if self.use_imu and self.balance_gain != 0.0:
+        if self.use_imu and self.balance_gain != 0.0 and self.imu_is_fresh():
             roll_deg -= self.imu_roll_deg * self.balance_gain
             pitch_deg -= self.imu_pitch_deg * self.balance_gain
 
@@ -934,13 +923,13 @@ class LocomotionNode(Node):
 
         rotation_x = [
             [1.0, 0.0, 0.0],
-            [0.0, math.cos(pitch_angle), -math.sin(pitch_angle)],
-            [0.0, math.sin(pitch_angle), math.cos(pitch_angle)],
+            [0.0, math.cos(roll_angle), -math.sin(roll_angle)],
+            [0.0, math.sin(roll_angle), math.cos(roll_angle)],
         ]
         rotation_y = [
-            [math.cos(roll_angle), 0.0, -math.sin(roll_angle)],
+            [math.cos(pitch_angle), 0.0, math.sin(pitch_angle)],
             [0.0, 1.0, 0.0],
-            [math.sin(roll_angle), 0.0, math.cos(roll_angle)],
+            [-math.sin(pitch_angle), 0.0, math.cos(pitch_angle)],
         ]
         rotation_z = [
             [math.cos(yaw_angle), -math.sin(yaw_angle), 0.0],
@@ -948,7 +937,7 @@ class LocomotionNode(Node):
             [0.0, 0.0, 1.0],
         ]
 
-        return matrix_multiply(matrix_multiply(rotation_x, rotation_y), rotation_z)
+        return matrix_multiply(matrix_multiply(rotation_z, rotation_y), rotation_x)
 
     def start_gait_cycle(self, stance_points, motion):
         linear_x_mps, linear_y_mps, yaw_rate_rad_s = motion
@@ -967,8 +956,12 @@ class LocomotionNode(Node):
             segment_steps = max(1, raw_steps // 6)
             total_steps = max(6, segment_steps * 6)
         else:
-            total_steps = max(8, round(map_value(speed_ratio, 0.0, 1.0, 126.0, 22.0)))
+            total_steps = max(8, round(map_value(speed_ratio, 0.0, 1.0, 60.0, 22.0)))
 
+        swing_fraction = 1.0 / 6.0 if self.gait == 'wave' else 0.5
+        min_steps = math.ceil(2 * self.step_height_mm * self.control_rate_hz
+                              / (0.7 * self.max_foot_speed_mm_s * swing_fraction))
+        total_steps = max(total_steps, min_steps)
         cycle_duration_sec = total_steps / self.control_rate_hz
         stride_x_mm = clamp(
             linear_x_mps * 1000.0 * cycle_duration_sec,
@@ -1001,21 +994,20 @@ class LocomotionNode(Node):
             ) / total_steps
             planar_delta_mm.append([delta_x, delta_y])
 
+        odom_scale = 2.0 * self.tripod_planar_travel_scale if self.gait == 'tripod' else 1.0
         return GaitCycleState(
             gait_name=self.gait,
             total_steps=total_steps,
-            lift_step_mm=self.step_height_mm / float(total_steps),
-            planar_delta_mm=planar_delta_mm,
             cycle_planar_travel_mm=cycle_planar_travel_from_deltas(
                 planar_delta_mm,
                 total_steps,
-                self.tripod_planar_travel_scale if self.gait == 'tripod' else 1.0,
+                self.tripod_planar_travel_scale if self.gait == 'tripod' else 5.0 / 6.0,
             ),
             baseline_points=copy.deepcopy(stance_points),
             points=points,
-            odom_vx_mps=stride_x_mm * self.control_rate_hz / (total_steps * 1000.0),
-            odom_vy_mps=stride_y_mm * self.control_rate_hz / (total_steps * 1000.0),
-            odom_vtheta_rps=math.radians(turn_deg) * self.control_rate_hz / total_steps,
+            odom_vx_mps=odom_scale * stride_x_mm * self.control_rate_hz / (total_steps * 1000.0),
+            odom_vy_mps=odom_scale * stride_y_mm * self.control_rate_hz / (total_steps * 1000.0),
+            odom_vtheta_rps=odom_scale * math.radians(turn_deg) * self.control_rate_hz / total_steps,
         )
 
     def advance_gait_cycle(self, gait_state: GaitCycleState):
@@ -1034,47 +1026,26 @@ class LocomotionNode(Node):
             phase_progress,
         )
 
-    def advance_wave_gait(self, gait_state: GaitCycleState):
-        total_steps = gait_state.total_steps
-        segment_steps = max(1, total_steps // 6)
-        lift_steps = max(1, total_steps // 18)
-        swing_steps = max(lift_steps + 1, total_steps // 9)
-
-        phase_index = min(5, gait_state.step_index // segment_steps)
-        phase_step = gait_state.step_index % segment_steps
-        lifted_leg = WAVE_SEQUENCE[phase_index]
-
-        for leg_index in range(6):
-            if leg_index == lifted_leg:
-                if phase_step < lift_steps:
-                    gait_state.points[leg_index][2] += gait_state.lift_step_mm * 18.0
-                elif phase_step < swing_steps:
-                    gait_state.points[leg_index][0] += gait_state.planar_delta_mm[leg_index][0] * 30.0
-                    gait_state.points[leg_index][1] += gait_state.planar_delta_mm[leg_index][1] * 30.0
-                elif phase_step < segment_steps:
-                    gait_state.points[leg_index][2] -= gait_state.lift_step_mm * 18.0
-            else:
-                gait_state.points[leg_index][0] -= gait_state.planar_delta_mm[leg_index][0] * 2.0
-                gait_state.points[leg_index][1] -= gait_state.planar_delta_mm[leg_index][1] * 2.0
-
-    def shift_leg_planar(self, gait_state: GaitCycleState, leg_index, scale):
-        gait_state.points[leg_index][0] += gait_state.planar_delta_mm[leg_index][0] * scale
-        gait_state.points[leg_index][1] += gait_state.planar_delta_mm[leg_index][1] * scale
+    def advance_wave_gait(self, gait_state):
+        gait_state.points = wave_points_for_phase(
+            gait_state.baseline_points, gait_state.cycle_planar_travel_mm,
+            self.step_height_mm, (gait_state.step_index + 1) / gait_state.total_steps
+        )
 
     def publish_points(self, points):
         leg_positions = self.transform_coordinates(points)
-        if not self.check_point_validity(leg_positions):
-            now_sec = self.get_clock().now().nanoseconds / 1e9
-            if (now_sec - self.last_invalid_warn_time) > 1.0:
-                self.get_logger().warn('Skipping pose publish because a leg target is outside the reachable workspace')
-                self.last_invalid_warn_time = now_sec
-            return
+        try:
+            targets = self.leg_positions_to_servo_targets(leg_positions)
+        except ValueError as exc:
+            self.get_logger().warn(f'Rejected whole pose: {exc}', throttle_duration_sec=1.0)
+            return False
 
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.name = list(JOINT_NAMES)
-        msg.position = self.leg_positions_to_servo_targets(leg_positions)
+        msg.position = [math.radians(angle) for angle in targets]
         self.target_publisher.publish(msg)
+        return True
 
     def transform_coordinates(self, points):
         leg_positions = []
@@ -1086,13 +1057,6 @@ class LocomotionNode(Node):
                 point[2] - LEG_Z_OFFSET_MM,
             ])
         return leg_positions
-
-    def check_point_validity(self, leg_positions):
-        for x_value, y_value, z_value in leg_positions:
-            leg_length = math.sqrt(x_value * x_value + y_value * y_value + z_value * z_value)
-            if leg_length > 248.0 or leg_length < 90.0:
-                return False
-        return True
 
     def leg_positions_to_servo_targets(self, leg_positions):
         servo_targets = []

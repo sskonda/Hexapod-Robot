@@ -1,5 +1,7 @@
 # Hexapod-Robot
 
+For the 2027_Improvements branch, see [design decisions, tests, and hardware validation](2027_IMPROVEMENTS.md).
+
 ROS 2 workspace for an 18-DOF hexapod robot with:
 
 - gait generation and servo output
@@ -125,8 +127,7 @@ ros2 launch hexapod_bringup exploration_stack.launch.py servo_dry_run:=false
 ```
 
 The explorer defaults to map-based frontier exploration. It subscribes to
-`/map`, searches reachable free cells with `strategy:=bfs` or
-`strategy:=dfs`, picks a frontier next to unknown space, and
+`/map`, searches reachable free cells with weighted Dijkstra (`strategy:=dijkstra`), picks a frontier next to unknown space, and
 publishes slow `cmd_vel` commands toward it. It still uses `/scan` as a local
 safety check and can fall back to the older open-space reactive behavior.
 
@@ -143,7 +144,7 @@ Useful tuning knobs:
 
 ```bash
 ros2 launch hexapod_bringup exploration_stack.launch.py \
-  strategy:=bfs \
+  strategy:=dijkstra \
   explorer_max_speed_mps:=0.025 \
   explorer_frontier_min_clearance_m:=0.15 \
   explorer_obstacle_stop_distance_m:=0.24 \
@@ -165,7 +166,7 @@ ros2 launch hexapod_locomotion hexapod_core.launch.py servo_dry_run:=true
 Notes:
 
 - `servo_dry_run:=true` keeps the robot from moving.
-- The launch file defaults to `servo_dry_run:=false`, so do not omit that flag unless you want hardware output.
+- The launch file defaults to `servo_dry_run:=true`; explicitly enable hardware output only after dry-run validation.
 - `apply_offsets:=true` by default, so saved calibration offsets are applied unless you disable them.
 - The default IMU bringup uses `imu_uart_port:=/dev/ttyAMA5`, `imu_mode:=NDOF_MODE`, `imu_publish_rate_hz:=50.0`, and `imu_use_external_crystal:=false`.
 - The default BNO055 UART recovery settings are `imu_read_retry_count:=3`, `imu_retry_backoff_sec:=0.01`, and `imu_yaw_filter_time_constant_sec:=0.5`.
@@ -183,7 +184,7 @@ Current behavior:
 
 - this launches `servo_driver` in dry-run mode
 - this launches the interactive `calibration` node
-- the `calibration` node itself still attempts hardware access unless you change its `dry_run` parameter, but it falls back to dry-run if hardware init fails
+- the `calibration` node also defaults to dry-run; use `calibration_dry_run:=false` only for supervised hardware calibration
 - the calibration file used by the locomotion stack is `ros2/hexapod_locomotion/config/servo_calibration.yaml`
 
 ### 5. Scripted Motion Tests
@@ -275,6 +276,6 @@ Current interfaces used by the main ROS 2 nodes:
 
 - X/Y odometry still starts from commanded gait motion and is only an approximation.
 - BNO055 fused yaw depends on calibration, magnetic environment, and frame conventions.
-- The open-space explorer is reactive only: it does not do frontier selection, global planning, recovery behaviors, or full collision checking.
+- The explorer uses weighted frontier planning and conservative LiDAR command gating; physical footprint, stopping distance, and hardware calibration still require measurement.
 - `slam_toolbox` can correct map-level drift through lidar scan matching, but it still needs a sane local `odom -> base_link` transform.
 - Hardware-specific nodes depend on Linux UART/I2C/GPIO access and will not behave like a full robot bringup on a desktop machine without those devices.

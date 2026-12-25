@@ -114,7 +114,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'servo_dry_run',
-            default_value='false',
+            default_value='true',
             description='When true, log servo targets without driving hardware.',
         ),
         DeclareLaunchArgument(

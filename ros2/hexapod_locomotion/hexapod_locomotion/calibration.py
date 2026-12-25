@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-import sys
+import math
 import time
 
 import rclpy
@@ -22,12 +22,8 @@ def map_value(value, from_low, from_high, to_low, to_high):
     return (to_high - to_low) * (value - from_low) / (from_high - from_low) + to_low
 
 
-_tty_out = open('/dev/tty', 'w')
-
-
 def tty_print(text):
-    _tty_out.write(text)
-    _tty_out.flush()
+    print(text, end='', flush=True)
 
 
 def clear_screen():
@@ -49,7 +45,8 @@ class PCA9685:
         self._math = math
         self.bus = smbus.SMBus(1)
         self.address = address
-        self.write(self.MODE1, 0x00)
+        self.write(self.MODE1, 0x20)  # Auto-increment.
+        self.write(0x01, self.read(0x01) & ~0x08)  # Update outputs on STOP.
 
     def write(self, reg, value):
         self.bus.write_byte_data(self.address, reg, value)
@@ -73,10 +70,10 @@ class PCA9685:
         self.write(self.MODE1, oldmode | 0x80)
 
     def set_pwm(self, channel, on, off):
-        self.write(self.LED0_ON_L + 4 * channel, on & 0xFF)
-        self.write(self.LED0_ON_H + 4 * channel, on >> 8)
-        self.write(self.LED0_OFF_L + 4 * channel, off & 0xFF)
-        self.write(self.LED0_OFF_H + 4 * channel, off >> 8)
+        if not 0 <= channel < 16 or not (0 <= on <= 4096 and 0 <= off <= 4096):
+            raise ValueError('Invalid PWM channel or count')
+        self.bus.write_i2c_block_data(self.address, self.LED0_ON_L + 4 * channel,
+                                      [on & 255, on >> 8, off & 255, off >> 8])
 
     def close(self):
         self.bus.close()
@@ -92,6 +89,8 @@ class ServoController:
         time.sleep(0.01)
 
     def set_servo_angle(self, channel, angle):
+        if not 0 <= channel < 32 or not math.isfinite(angle) or not 0 <= angle <= 180:
+            raise ValueError('Invalid servo channel or angle')
         duty_cycle = map_value(angle, 0, 180, 500, 2500)
         duty_cycle = map_value(duty_cycle, 0, 20000, 0, 4095)
         if channel < 16:
@@ -101,9 +100,9 @@ class ServoController:
 
     def relax(self):
         for i in range(8):
-            self.pwm_41.set_pwm(i + 8, 4096, 4096)
-            self.pwm_40.set_pwm(i, 4096, 4096)
-            self.pwm_40.set_pwm(i + 8, 4096, 4096)
+            self.pwm_41.set_pwm(i + 8, 0, 4096)
+            self.pwm_40.set_pwm(i, 0, 4096)
+            self.pwm_40.set_pwm(i + 8, 0, 4096)
 
     def close(self, relax=True):
         if relax:
@@ -145,7 +144,7 @@ class CalibrationNode(Node):
         )
 
         self.declare_parameter('calibration_file', default_yaml)
-        self.declare_parameter('dry_run', False)
+        self.declare_parameter('dry_run', True)
         self.declare_parameter('step_small', 1.0)
         self.declare_parameter('step_large', 5.0)
         self.declare_parameter('relax_on_exit', True)
@@ -191,7 +190,7 @@ class CalibrationNode(Node):
         msg = JointState()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.name = list(JOINT_NAMES)
-        msg.position = [angles[name] for name in JOINT_NAMES]
+        msg.position = [math.radians(angles[name]) for name in JOINT_NAMES]
         self.publisher.publish(msg)
 
     def apply_pose(self):

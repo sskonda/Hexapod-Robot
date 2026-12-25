@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 
+import math
+import time
 from pathlib import Path
 
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
+from std_srvs.srv import Trigger
 from ament_index_python.packages import get_package_share_directory
 
 from .calibration import ServoController
@@ -30,6 +33,9 @@ class ServoDriver(Node):
         self.declare_parameter('enable_power_control', True)
         self.declare_parameter('servo_power_disable_gpio', 4)
         self.declare_parameter('disable_power_on_exit', False)
+        self.declare_parameter('target_timeout_sec', 0.5)
+        self.declare_parameter('joint_min_deg', [0.0] * len(JOINT_NAMES))
+        self.declare_parameter('joint_max_deg', [180.0] * len(JOINT_NAMES))
 
         self.calibration_file = self.get_parameter('calibration_file').value
         self.apply_offsets = bool(self.get_parameter('apply_offsets').value)
@@ -39,7 +45,20 @@ class ServoDriver(Node):
         self.servo_power_disable_gpio = int(self.get_parameter('servo_power_disable_gpio').value)
         self.disable_power_on_exit = bool(self.get_parameter('disable_power_on_exit').value)
         self.dry_run_reason = 'dry_run parameter enabled' if self.dry_run else ''
+        self.timeout = max(0.05, float(self.get_parameter('target_timeout_sec').value))
+        self.limits = list(zip(self.get_parameter('joint_min_deg').value,
+                               self.get_parameter('joint_max_deg').value))
+        if len(self.limits) != len(JOINT_NAMES) or any(
+                not 0 <= low < high <= 180 for low, high in self.limits):
+            raise ValueError('Invalid joint limits')
+        self.last_target_time = None
+        self.last_stamp_ns = None
+        self.last_angles = {}
+        self.fault = False
+        self.power_enabled = False
 
+        if not self.dry_run and not Path(self.calibration_file).is_file():
+            raise ValueError('Live output requires a calibration file')
         raw_offsets = load_offsets(self.calibration_file)
         self.offsets = normalize_offsets_for_locomotion(raw_offsets)
         self.servo_power_disable = None
@@ -53,7 +72,9 @@ class ServoDriver(Node):
             10
         )
 
-        self.get_logger().info(f'servo_driver listening on /servo_targets')
+        self.create_timer(0.05, self.watchdog)
+        self.create_service(Trigger, '~/reset_fault', self.reset_fault)
+        self.get_logger().info('servo_driver listening on /servo_targets')
         self.get_logger().info(f'calibration_file={self.calibration_file}')
         self.get_logger().info(f'apply_offsets={self.apply_offsets}, dry_run={self.dry_run}')
         if any(abs(self.offsets[name] - raw_offsets[name]) > 1e-6 for name in JOINT_NAMES):
@@ -76,11 +97,10 @@ class ServoDriver(Node):
         try:
             from gpiozero import OutputDevice
 
-            self.servo_power_disable = OutputDevice(self.servo_power_disable_gpio)
-            # Matches Sample_Code/Server/control.py where driving GPIO 4 low enables servo power.
-            self.servo_power_disable.off()
+            self.servo_power_disable = OutputDevice(self.servo_power_disable_gpio, initial_value=True)
+            # Active-low enable; keep power off until the first valid full pose.
             self.get_logger().info(
-                f'Servo power enabled using GPIO {self.servo_power_disable_gpio}'
+                f'Servo power interlock configured on GPIO {self.servo_power_disable_gpio}'
             )
         except Exception as exc:
             self.get_logger().warn(
@@ -103,39 +123,61 @@ class ServoDriver(Node):
             self.dry_run = True
             return None
 
+    def watchdog(self):
+        if (not self.fault and self.last_target_time is not None
+                and time.monotonic() - self.last_target_time > self.timeout):
+            self.fault = True
+            self.get_logger().error('Servo command timeout; holding last pose. Reset fault to resume.')
+
+    def reset_fault(self, request, response):
+        self.fault = False
+        self.last_target_time = None
+        self.last_stamp_ns = None
+        self.last_angles = {}
+        response.success = True
+        response.message = 'Ready for a fresh complete target'
+        return response
+
     def target_callback(self, msg: JointState):
-        if len(msg.name) != len(msg.position):
-            self.get_logger().error('JointState name and position length mismatch')
+        self.watchdog()
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        age = (self.get_clock().now().nanoseconds - stamp) * 1e-9
+        if self.fault or not 0 <= age <= self.timeout:
             return
-
+        if self.last_stamp_ns is not None and stamp <= self.last_stamp_ns:
+            return
+        if (len(msg.name) != len(JOINT_NAMES) or len(msg.position) != len(JOINT_NAMES)
+                or set(msg.name) != set(JOINT_NAMES)):
+            self.get_logger().error('Rejecting incomplete/duplicate joint target', throttle_duration_sec=1.0)
+            return
         commanded = dict(zip(msg.name, msg.position))
-        applied = {}
-
-        for joint in JOINT_NAMES:
-            if joint not in commanded:
-                continue
-
-            value = float(commanded[joint])
-            if self.apply_offsets:
-                value += self.offsets.get(joint, 0.0)
-            applied[joint] = value
-
-        if self.dry_run:
-            short = ', '.join([f'{k}={v:.2f}' for k, v in applied.items()])
-            self.get_logger().info(f'DRY RUN servo targets -> {short}')
+        applied = {name: math.degrees(commanded[name]) +
+                   (self.offsets[name] if self.apply_offsets else 0.0) for name in JOINT_NAMES}
+        if any(not math.isfinite(applied[name]) or not low <= applied[name] <= high
+               for name, (low, high) in zip(JOINT_NAMES, self.limits)):
+            self.get_logger().error('Rejecting out-of-range joint target', throttle_duration_sec=1.0)
             return
+        try:
+            if not self.dry_run:
+                self.write_hardware(applied)
+                if self.servo_power_disable is not None and not self.power_enabled:
+                    self.servo_power_disable.off()
+                    self.power_enabled = True
+            if self.dry_run:
+                self.last_angles = applied
+            self.last_stamp_ns = stamp
+            self.last_target_time = time.monotonic()
+        except Exception as exc:
+            self.fault = True
+            self.get_logger().error(f'Servo I2C failure; holding output: {exc}')
 
-        self.write_hardware(applied)
-
-    def write_hardware(self, applied_targets: dict):
+    def write_hardware(self, applied_targets):
         if self.servo is None:
-            self.get_logger().warn('Servo controller is unavailable; skipping hardware write')
-            return
-
-        for joint in JOINT_NAMES:
-            if joint not in applied_targets:
-                continue
-            self.servo.set_servo_angle(JOINT_CHANNELS[joint], applied_targets[joint])
+            raise RuntimeError('Servo controller unavailable')
+        for joint, angle in applied_targets.items():
+            if abs(angle - self.last_angles.get(joint, math.inf)) >= 0.1:
+                self.servo.set_servo_angle(JOINT_CHANNELS[joint], angle)
+                self.last_angles[joint] = angle
 
     def destroy_node(self):
         if self.servo is not None:

@@ -72,7 +72,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'servo_dry_run',
-            default_value='false',
+            default_value='true',
             description='When true, servo_driver logs commands instead of driving hardware.',
         ),
         DeclareLaunchArgument(
@@ -112,7 +112,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'tripod_planar_travel_scale',
-            default_value='2.0',
+            default_value='0.5',
             description='Tripod gait planar foot-travel multiplier passed through to hexapod_core.launch.py.',
         ),
         DeclareLaunchArgument(

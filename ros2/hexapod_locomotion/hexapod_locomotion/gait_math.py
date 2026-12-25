@@ -3,7 +3,7 @@
 """Pure gait helpers that do not depend on ROS."""
 
 TRIPOD_GROUP_PHASE_OFFSETS = (0.5, 0.0, 0.5, 0.0, 0.5, 0.0)
-DEFAULT_TRIPOD_PLANAR_TRAVEL_SCALE = 2.0
+DEFAULT_TRIPOD_PLANAR_TRAVEL_SCALE = 0.5
 
 
 def clamp_unit_interval(value: float) -> float:
@@ -25,10 +25,8 @@ def cycle_planar_travel_from_deltas(
 ):
     """Expand per-step planar deltas into full-cycle tripod travel.
 
-    The older tripod gait effectively swung each foot through about twice the
-    per-cycle stride that the smooth phase-based gait uses by default. Keeping
-    this scale at ``2.0`` preserves that familiar physical step size while
-    still avoiding the old wrap discontinuity.
+    Tripod stance occupies half a cycle; stance travel equals speed times
+    stance duration. The scale is a calibration factor for measured slip.
     """
 
     scale = max(0.0, float(travel_scale))
@@ -44,6 +42,7 @@ def tripod_leg_pose(
     step_height_mm: float,
     phase_progress: float,
     phase_offset: float,
+    swing_fraction: float = 0.5,
 ):
     """Compute a closed tripod-gait foot pose from the cycle phase.
 
@@ -55,12 +54,12 @@ def tripod_leg_pose(
     """
 
     local_phase = (float(phase_progress) + float(phase_offset)) % 1.0
-    if local_phase < 0.5:
-        swing_progress = local_phase / 0.5
+    if local_phase < swing_fraction:
+        swing_progress = local_phase / swing_fraction
         planar_scale = swing_progress - 0.5
         lift_mm = float(step_height_mm) * triangular_lift_scale(swing_progress)
     else:
-        stance_progress = (local_phase - 0.5) / 0.5
+        stance_progress = (local_phase - swing_fraction) / (1.0 - swing_fraction)
         planar_scale = 0.5 - stance_progress
         lift_mm = 0.0
 
@@ -87,3 +86,9 @@ def tripod_points_for_phase(
         )
         for leg_index, baseline_point in enumerate(baseline_points)
     ]
+
+def wave_points_for_phase(baseline_points, travel, height, phase):
+    sequence = (5, 2, 1, 0, 3, 4)
+    return [tripod_leg_pose(point, travel[i], height, phase,
+                           -sequence.index(i) / 6, 1 / 6)
+            for i, point in enumerate(baseline_points)]
