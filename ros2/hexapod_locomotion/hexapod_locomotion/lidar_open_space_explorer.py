@@ -13,7 +13,7 @@ from collections import deque
 from dataclasses import dataclass
 
 import rclpy
-from geometry_msgs.msg import Point, Twist
+from geometry_msgs.msg import Point, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
@@ -21,6 +21,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profi
 from rclpy.time import Time
 from sensor_msgs.msg import Imu, LaserScan
 from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
 from visualization_msgs.msg import Marker, MarkerArray
 
@@ -123,6 +124,7 @@ class LidarOpenSpaceExplorer(Node):
 
         self.declare_parameter('scan_topic', '/scan')
         self.declare_parameter('map_topic', '/map')
+        self.declare_parameter('require_scan_pose_feedback', False)
         self.declare_parameter('cmd_vel_topic', 'cmd_vel')
         self.declare_parameter('target_marker_topic', '/explorer/targets')
         self.declare_parameter('base_frame', 'base_link')
@@ -287,6 +289,14 @@ class LidarOpenSpaceExplorer(Node):
         self.last_gyro_stamp = None
         self.spin_step_yaw = 0.0
         self.planner_cache = None
+        self.navigation_fault = ''
+        self.motion_sample = self.progress_xy = self.blocked_since = None
+        self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+        self.recovery = self.recovery_anchor = self.recovery_direction = None
+        self.recovery_attempts = 0
+        self.navigation_heading = None
+        self.scan_pose = None
+        self.require_scan_pose_feedback = as_bool(self.get_parameter('require_scan_pose_feedback').value)
 
         self._load_parameters()
 
@@ -297,6 +307,7 @@ class LidarOpenSpaceExplorer(Node):
         self.create_subscription(LaserScan, self.scan_topic, self.scan_callback, qos_profile_sensor_data)
         self.create_subscription(Imu, '/imu/data_raw', self.gyro_callback, qos_profile_sensor_data)
         self.create_subscription(OccupancyGrid, self.map_topic, self.map_callback, 10)
+        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.scan_pose_callback, 10)
         self.create_subscription(String, self.qr_spin_qr_text_topic, self.qr_text_callback, 10)
         marker_state_qos = QoSProfile(depth=1)
         marker_state_qos.reliability = ReliabilityPolicy.RELIABLE
@@ -307,6 +318,7 @@ class LidarOpenSpaceExplorer(Node):
             self.marker_state_callback,
             marker_state_qos,
         )
+        self.create_service(Trigger, '~/reset_navigation_fault', self.reset_navigation_fault)
         self.add_on_set_parameters_callback(self.parameter_update_callback)
         self.create_timer(1.0 / self.cmd_vel_rate_hz, self.control_loop)
 
@@ -983,8 +995,28 @@ class LidarOpenSpaceExplorer(Node):
         self.latest_scan = msg
         self.latest_scan_time = self.get_clock().now()
 
+    def scan_pose_callback(self, msg):
+        stamp = Time.from_msg(msg.header.stamp)
+        p,q = msg.pose.pose.position,msg.pose.pose.orientation
+        cov = [msg.pose.covariance[i] for i in (0,7,35)]
+        if (msg.header.frame_id != self.map_frame
+                or not 0 <= (self.get_clock().now()-stamp).nanoseconds*1e-9 <= 10
+                or not all(math.isfinite(v) for v in (p.x,p.y,q.x,q.y,q.z,q.w,*cov))
+                or any(v < 0 for v in cov) or not .99 < math.hypot(q.x,q.y,q.z,q.w) < 1.01):
+            return
+        if self.scan_pose is None or stamp.nanoseconds > self.scan_pose[1].nanoseconds:
+            self.scan_pose = ((p.x,p.y,quaternion_to_yaw(q.x,q.y,q.z,q.w)),stamp)
+
+    def feedback_pose(self, pose, fresh=False):
+        if not self.require_scan_pose_feedback:
+            return pose
+        if self.scan_pose is None or (fresh and not 0 <= (self.get_clock().now()-self.scan_pose[1]).nanoseconds*1e-9 <= 10):
+            return None
+        return self.scan_pose[0] if pose is not None else None
+
     def map_callback(self, msg: OccupancyGrid):
-        if not self.valid_grid(msg) or msg.header.frame_id != self.map_frame:
+        if (not self.valid_grid(msg) or msg.header.frame_id != self.map_frame
+                or any(not -1 <= v <= 100 for v in msg.data)):
             self.planner_cache = None
             self.latest_map = None
             self.clear_current_frontier()
@@ -1091,7 +1123,7 @@ class LidarOpenSpaceExplorer(Node):
         scan_age_sec = (
             self.get_clock().now() - self.latest_scan_time
         ).nanoseconds * 1e-9
-        if scan_age_sec > self.scan_timeout_sec:
+        if not 0 <= scan_age_sec <= self.scan_timeout_sec or self.scan_points() is None:
             if self.qr_spin_active:
                 self.abort_qr_spin()
             self.get_logger().warn(
@@ -1101,9 +1133,13 @@ class LidarOpenSpaceExplorer(Node):
             self.publish_motion(cmd)
             return
 
-        if self.mission_mode == 'done':
+        if self.navigation_fault or self.mission_mode == 'done':
             self.clear_target_markers()
             self.publish_motion(cmd)
+            return
+
+        if self.recovery is not None:
+            self.recover_motion()
             return
 
         if self.qr_spin_active or self.mission_mode == 'qr_spin':
@@ -1121,7 +1157,8 @@ class LidarOpenSpaceExplorer(Node):
             self.publish_motion(cmd)
             return
 
-        if self.exploration_mode == 'frontier' and not self.reactive_fallback and not self.map_is_fresh():
+        if (self.exploration_mode == 'frontier' and not self.reactive_fallback
+                and (not self.map_is_fresh() or self.robot_pose_in_map() is None)):
             self.publish_motion(cmd)
             return
 
@@ -1155,60 +1192,269 @@ class LidarOpenSpaceExplorer(Node):
         return all(0 <= (now - stamp).nanoseconds * 1e-9 <= self.map_timeout_sec
                    for stamp in (self.latest_map_time, Time.from_msg(self.latest_map.header.stamp)))
 
-    def publish_motion(self, cmd):
-        if (not all(math.isfinite(v) for v in (cmd.linear.x, cmd.linear.y, cmd.angular.z))
-                or (self.cmd_is_nonzero(cmd) and not self.safe_motion(cmd))):
-            self.get_logger().warn('Motion blocked by scan/footprint guard', throttle_duration_sec=1.0)
-            cmd = Twist()
-            if self.qr_spin_active:
-                self.abort_qr_spin()
-        self.cmd_pub.publish(cmd)
-
-    def safe_motion(self, cmd):
+    def scan_points(self):
         scan = self.latest_scan
-        if (scan is None or not scan.ranges or not all(math.isfinite(v) for v in
-                (scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max))
-                or scan.angle_increment == 0 or not 0 <= scan.range_min < scan.range_max):
-            return False
-        vx, vy, wz = cmd.linear.x, cmd.linear.y, cmd.angular.z
-        if not all(math.isfinite(v) for v in (vx, vy, wz)):
-            return False
-        age = (self.get_clock().now() - Time.from_msg(scan.header.stamp)).nanoseconds * 1e-9
-        if not 0 <= age <= self.scan_timeout_sec:
-            return False
+        if scan is None or self.latest_scan_time is None or not scan.ranges:
+            return None
+        step = abs(scan.angle_increment)
+        if (not all(math.isfinite(v) for v in (scan.angle_min, scan.angle_max, step,
+                scan.range_min, scan.range_max)) or not 0 < step <= math.radians(5)
+                or abs(len(scan.ranges)*step - 2*math.pi) > max(2*step, math.radians(5))
+                or abs(scan.angle_max-scan.angle_min-(len(scan.ranges)-1)*scan.angle_increment) > step*.5
+                or not 0 <= scan.range_min < self.robot_radius_m
+                or scan.range_max <= self.robot_radius_m + self.planner_safety_margin_m):
+            return None
+        now = self.get_clock().now()
+        if not all(0 <= (now-t).nanoseconds*1e-9 <= self.scan_timeout_sec
+                   for t in (self.latest_scan_time, Time.from_msg(scan.header.stamp))):
+            return None
         try:
             tf = self.tf_buffer.lookup_transform(self.base_frame, scan.header.frame_id, Time.from_msg(scan.header.stamp))
         except TransformException:
-            return False
+            return None
         t, q = tf.transform.translation, tf.transform.rotation
-        rotation = quaternion_to_yaw(q.x, q.y, q.z, q.w)
-        radius = max(self.robot_radius_m + self.planner_safety_margin_m,
-                     self.obstacle_stop_distance_m)
-        speed = math.hypot(vx, vy)
-        # Include one command timeout plus a scan/control reaction margin.
-        horizon = self.scan_timeout_sec + 0.5 + 1.0 / self.cmd_vel_rate_hz
-        dx, dy = vx * horizon, vy * horizon
-        limit = dx*dx + dy*dy
-        heading = math.atan2(vy, vx)
-        half_sector = math.pi if abs(wz) > 1e-6 else math.pi / 2
-        beams = valid = 0
+        if not all(math.isfinite(v) for v in (t.x,t.y,q.x,q.y,q.z,q.w)) or not .99 < math.hypot(q.x,q.y,q.z,q.w) < 1.01:
+            return None
+        rotation = quaternion_to_yaw(q.x,q.y,q.z,q.w)
+        points, valid_beams = [], []
         for i, raw in enumerate(scan.ranges):
-            angle = scan.angle_min + i * scan.angle_increment + rotation
-            if abs(normalize_angle(angle - heading)) > half_sector:
-                continue
-            beams += 1
-            if raw == -math.inf or (math.isfinite(raw) and 0 < raw < scan.range_min):
-                return False
+            if raw == -math.inf or (math.isfinite(raw) and raw < scan.range_min):
+                return None
             distance = self.sanitize_range(raw, scan.range_min, scan.range_max)
-            if distance is None:
-                continue
-            valid += 1
-            x, y = t.x + distance*math.cos(angle), t.y + distance*math.sin(angle)
-            u = clamp((x*dx + y*dy) / limit, 0, 1) if limit else 0
-            if math.hypot(x - u*dx, y - u*dy) <= radius:
+            valid_beams.append(distance is not None)
+            if distance is not None:
+                angle = scan.angle_min + i*scan.angle_increment + rotation
+                points.append((t.x + distance*math.cos(angle), t.y + distance*math.sin(angle)))
+        # Full-circle observability: no large blind sector, including across the scan seam.
+        gap = 0
+        for valid in valid_beams + valid_beams:
+            gap = 0 if valid else gap + 1
+            if gap*step > math.radians(10):
+                return None
+        return points if len(points) >= .9*len(valid_beams) else None
+
+    def valid_motion_command(self, cmd):
+        vx,vy,wz = cmd.linear.x,cmd.linear.y,cmd.angular.z
+        return (all(math.isfinite(v) for v in (vx,vy,wz))
+                and abs(vx) <= self.max_speed_mps+1e-9
+                and abs(vy) <= self.max_lateral_speed_mps+1e-9
+                and abs(wz) <= self.max_turn_rate_rad_s+1e-9)
+
+    def safe_motion(self, cmd, points=None, retreat=False):
+        points = self.scan_points() if points is None else points
+        if points is None or not self.valid_motion_command(cmd):
+            return False
+        vx,vy,wz = cmd.linear.x,cmd.linear.y,cmd.angular.z
+        radius = max(self.robot_radius_m + self.planner_safety_margin_m, self.obstacle_stop_distance_m)
+        horizon = self.scan_timeout_sec + .5 + 1/self.cmd_vel_rate_hz
+        dx, dy = vx*horizon, vy*horizon
+        length = math.hypot(dx,dy)
+        if min(self.latest_scan.range_max, self.max_usable_range_m) <= radius + length:
+            return False
+        for x,y in points:
+            distance = math.hypot(x,y)
+            projection = x*dx + y*dy
+            if distance <= self.robot_radius_m:
                 return False
-        expected = 2 * half_sector / abs(scan.angle_increment)
-        return beams >= 0.85 * expected and valid >= 0.9 * beams and speed <= self.max_speed_mps + self.max_lateral_speed_mps
+            if retreat and length and not wz and distance < radius and projection < 0:
+                continue  # Only retreat monotonically away from an inflated but non-contact obstacle.
+            # Tangential-segment deviation of a constant body twist is bounded by
+            # |v|*|w|*t^2/2, including simultaneous heading correction.
+            u = clamp(projection/(length*length),0,1) if length else 0
+            if math.hypot(x-u*dx,y-u*dy) <= radius + length*abs(wz)*horizon/2:
+                return False
+        return True
+
+    def latch_navigation_fault(self, reason):
+        if not self.navigation_fault:
+            self.get_logger().error('Navigation stopped: ' + reason)
+            self.navigation_fault = reason
+        self.recovery = self.motion_sample = self.progress_xy = self.blocked_since = None
+        self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+        if self.qr_spin_active:
+            self.abort_qr_spin()
+
+    def reset_navigation_fault(self, request, response):
+        points = self.scan_points()
+        response.success = bool(points and all(math.hypot(*p) > self.robot_radius_m for p in points))
+        if response.success:
+            self.navigation_fault = ''
+            self.navigation_heading = None
+            self.recovery = self.recovery_anchor = self.recovery_direction = None
+            self.recovery_attempts = 0
+            self.motion_sample = self.progress_xy = self.blocked_since = None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            self.clear_current_frontier()
+            self.clear_home_target()
+            self.wall_escape_active = False
+            self.wall_escape_side = 0
+            self.wall_escape_clear_since_sec = None
+        response.message = 'Navigation reset' if response.success else 'Clear the obstacle and restore a valid scan first'
+        return response
+
+    def motion_status(self, pose, cmd):
+        now = self.now_sec()
+        previous = self.motion_sample
+        self.motion_sample = (pose, now, cmd)
+        if previous is None or pose is None or previous[0] is None or not 0 < now-previous[1] <= self.scan_timeout_sec+1:
+            self.progress_xy = pose[:2] if pose is not None else None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            return ''
+        last, stamp, last_cmd = previous
+        dt = now-stamp
+        if (math.dist(pose[:2],last[:2]) > .25 + 2*self.max_speed_mps*dt
+                or abs(normalize_angle(pose[2]-last[2])) > .5 + 2*self.max_turn_rate_rad_s*dt):
+            self.progress_xy = pose[:2]
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            return 'pose jump'
+        if self.recovery_anchor is not None and math.dist(pose[:2],self.recovery_anchor) >= .20:
+            self.recovery_attempts = 0
+            self.recovery_anchor = self.recovery_direction = None
+        speed = math.hypot(last_cmd.linear.x,last_cmd.linear.y)
+        if speed > 1e-6:
+            self.expected_distance += speed*dt
+            self.expected_yaw = self.measured_yaw = 0.0
+        elif abs(last_cmd.angular.z) > 1e-6:
+            self.expected_yaw += abs(last_cmd.angular.z)*dt
+            self.measured_yaw += math.copysign(1,last_cmd.angular.z)*normalize_angle(pose[2]-last[2])
+            if self.measured_yaw >= .12:
+                self.expected_yaw = self.measured_yaw = 0.0
+        if self.progress_xy is None or math.dist(pose[:2],self.progress_xy) >= .025:
+            self.progress_xy = pose[:2]
+            self.expected_distance = 0.0
+        return 'no measured progress' if self.expected_distance >= .18 or self.expected_yaw >= .30 else ''
+
+    def recovery_step_safe(self, cmd, pose, points):
+        if not self.safe_motion(cmd, points, retreat=True):
+            return False
+        c,s = math.cos(pose[2]),math.sin(pose[2])
+        dx,dy = cmd.linear.x*6,cmd.linear.y*6
+        target = (pose[0]+c*dx-s*dy,pose[1]+s*dx+c*dy)
+        return self.path_segment_safe(target)
+
+    def start_recovery(self, pose, points, previous_cmd):
+        if self.recovery_attempts >= 2:
+            self.latch_navigation_fault('recovery attempts exhausted')
+            return
+        heading = math.atan2(-previous_cmd.linear.y,-previous_cmd.linear.x)
+        if math.hypot(previous_cmd.linear.x,previous_cmd.linear.y) < 1e-6:
+            heading = 0.0
+        for offset in (0,math.pi/4,-math.pi/4,math.pi/2,-math.pi/2,3*math.pi/4,-3*math.pi/4,math.pi):
+            angle = heading+offset
+            direction = (math.cos(angle),math.sin(angle))
+            if (not self.reverse_allowed and direction[0] < -1e-6
+                    or not self.crab_motion and abs(direction[1]) > 1e-6
+                    or self.recovery_direction is not None and sum(a*b for a,b in zip(direction,self.recovery_direction)) > .9):
+                continue
+            cmd = Twist()
+            speed = min(.012,self.max_speed_mps,self.max_lateral_speed_mps)
+            cmd.linear.x,cmd.linear.y = speed*direction[0],speed*direction[1]
+            if speed <= 0 or not self.recovery_step_safe(cmd,pose,points):
+                continue
+            self.recovery_attempts += 1
+            self.recovery_anchor = self.recovery_anchor or pose[:2]
+            self.recovery_direction = direction
+            self.recovery = (cmd,pose,self.now_sec()+12)
+            self.motion_sample = self.progress_xy = self.blocked_since = None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            self.get_logger().warn(f'Bounded recovery attempt {self.recovery_attempts}/2')
+            return
+        self.latch_navigation_fault('no collision-free recovery route')
+
+    def recover_motion(self):
+        cmd, origin, deadline = self.recovery
+        pose = self.feedback_pose(self.robot_pose_in_map() if self.map_is_fresh() else None, fresh=True)
+        points = self.scan_points()
+        if pose is None or points is None:
+            self.latch_navigation_fault('recovery feedback lost')
+        elif any(math.hypot(*p) <= self.robot_radius_m for p in points):
+            self.latch_navigation_fault('obstacle inside modeled body footprint')
+        elif (math.dist(pose[:2],origin[:2]) > .18
+              or abs(normalize_angle(pose[2]-origin[2])) > .25):
+            self.latch_navigation_fault('unexpected rotation or displacement during recovery')
+        elif ((pose[0]-origin[0])*(cmd.linear.x*math.cos(origin[2])-cmd.linear.y*math.sin(origin[2]))
+              + (pose[1]-origin[1])*(cmd.linear.x*math.sin(origin[2])+cmd.linear.y*math.cos(origin[2]))
+              >= .04*math.hypot(cmd.linear.x,cmd.linear.y)):
+            self.recovery = self.motion_sample = self.progress_xy = self.blocked_since = None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            self.suppress_current_frontier('no_progress')
+            self.clear_home_target()
+            self.get_logger().info('Recovery displacement verified; replanning')
+        elif self.now_sec() >= deadline or not self.recovery_step_safe(cmd,pose,points):
+            self.recovery = None
+            self.start_recovery(pose,points,cmd)
+        else:
+            self.publish_motion(cmd, recovering=True)
+            return
+        self.cmd_pub.publish(Twist())
+
+    def publish_motion(self, cmd, recovering=False):
+        if not self.valid_motion_command(cmd):
+            self.motion_sample = self.progress_xy = self.blocked_since = None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+            self.cmd_pub.publish(Twist())
+            return
+        points = self.scan_points()
+        pose = self.robot_pose_in_map() if self.map_is_fresh() else None
+        heading_corrected = False
+        if pose is None or self.qr_spin_active or abs(cmd.angular.z) > 1e-6 or not self.enabled:
+            self.navigation_heading = None
+        elif self.crab_motion and not recovering and math.hypot(cmd.linear.x,cmd.linear.y) > 1e-6:
+            if self.navigation_heading is None:
+                self.navigation_heading = pose[2]
+            error = normalize_angle(self.navigation_heading-pose[2])
+            if abs(error) > .02:
+                cmd.angular.z = clamp(self.turn_gain*error,-self.max_turn_rate_rad_s,self.max_turn_rate_rad_s)
+                heading_corrected = True
+                if abs(error) > .35:
+                    cmd.linear.x = cmd.linear.y = 0.0  # Reorient before more translation.
+
+        if points and any(math.hypot(*p) <= self.robot_radius_m for p in points):
+            self.latch_navigation_fault('obstacle inside modeled body footprint')
+        if self.recovery is not None and (points is None or not self.enabled):
+            self.latch_navigation_fault('recovery interrupted')
+        requested = cmd
+        blocked = self.cmd_is_nonzero(cmd) and not self.safe_motion(cmd,points,retreat=recovering)
+        if blocked and heading_corrected and math.hypot(cmd.linear.x,cmd.linear.y) > 1e-6:
+            cmd.angular.z = 0.0
+            blocked = not self.safe_motion(cmd,points)
+
+        feedback = self.feedback_pose(pose)
+        if (self.navigation_fault or not self.enabled or points is None or blocked
+                or (self.require_scan_pose_feedback and feedback is None)
+                or not all(math.isfinite(v) for v in (cmd.linear.x,cmd.linear.y,cmd.angular.z))):
+            cmd = Twist()
+            if self.qr_spin_active:
+                self.abort_qr_spin()
+        if not self.navigation_fault and self.enabled and feedback is not None and points is not None and not self.qr_spin_active:
+            status = self.motion_status(feedback,cmd)
+            if status == 'pose jump':
+                self.navigation_heading = None
+                self.motion_sample = None
+                self.visited_cells = bytearray(len(self.visited_cells))
+                self.suppressed_frontiers.clear()
+                self.recent_frontier_paths.clear()
+                self.clear_current_frontier()
+                self.clear_home_target()
+                if recovering:
+                    self.latch_navigation_fault(status)
+                cmd = Twist()
+            elif not recovering and self.mission_mode != 'done':
+                self.blocked_since = (self.blocked_since if self.blocked_since is not None else self.now_sec()) if blocked else None
+                if (all(math.isfinite(v) for v in (requested.linear.x,requested.linear.y,requested.angular.z))
+                        and (self.cmd_is_nonzero(requested) or blocked)
+                        and (status or (self.blocked_since is not None and self.now_sec()-self.blocked_since >= 3))):
+                    self.get_logger().warn('Recovery requested: ' + (status or 'blocked command'))
+                    recovery_pose = self.feedback_pose(pose,fresh=True)
+                    if recovery_pose is None:
+                        self.latch_navigation_fault('scan-matched pose feedback stale')
+                    else:
+                        self.start_recovery(recovery_pose,points,requested)
+                    cmd = Twist()
+        else:
+            self.motion_sample = self.progress_xy = self.blocked_since = None
+            self.expected_distance = self.expected_yaw = self.measured_yaw = 0.0
+        self.cmd_pub.publish(cmd)
 
     def reactive_fallback_command(self) -> Twist:
         cmd = Twist()
@@ -1774,7 +2020,7 @@ class LidarOpenSpaceExplorer(Node):
             )
             if scan_clearance is not None and scan_clearance < self.obstacle_stop_distance_m:
                 self.get_logger().warn(
-                    'Map target direction is blocked by scan; using simple LiDAR heading.',
+                    'Map target direction is blocked by scan.',
                     throttle_duration_sec=2.0,
                 )
                 if self.frontier_progress_timed_out(distance_m):
@@ -2902,6 +3148,8 @@ class LidarOpenSpaceExplorer(Node):
         if not 0 <= age <= self.map_timeout_sec:
             return None
         t, q = transform.transform.translation, transform.transform.rotation
+        if not all(math.isfinite(v) for v in (q.x,q.y,q.z,q.w)) or not .99 < math.hypot(q.x,q.y,q.z,q.w) < 1.01:
+            return None
         pose = (t.x, t.y, quaternion_to_yaw(q.x, q.y, q.z, q.w))
         return pose if all(math.isfinite(v) for v in pose) else None
 
@@ -3003,7 +3251,7 @@ class LidarOpenSpaceExplorer(Node):
         if not candidates:
             candidates = [(-costs[i] * grid.info.resolution, i, (), 0)
                           for i in range(len(parent)) if reachable[i] and not self.visited_cells[i]
-                          and self.unvisited_goal_min_distance_m <= costs[i]*grid.info.resolution <= self.unvisited_goal_max_distance_m]
+                          and self.unvisited_goal_min_distance_m <= costs[i]*grid.info.resolution]
         for score, index, cells, visible in sorted(candidates, reverse=True):
             if index == start:
                 continue
@@ -3025,7 +3273,12 @@ class LidarOpenSpaceExplorer(Node):
     def valid_grid(grid):
         return (grid is not None and grid.info.width > 0 and grid.info.height > 0
                 and math.isfinite(grid.info.resolution) and grid.info.resolution > 0
-                and len(grid.data) == grid.info.width * grid.info.height)
+                and len(grid.data) == grid.info.width * grid.info.height
+                and all(math.isfinite(v) for v in (grid.info.origin.position.x,grid.info.origin.position.y,
+                    grid.info.origin.orientation.x,grid.info.origin.orientation.y,
+                    grid.info.origin.orientation.z,grid.info.origin.orientation.w))
+                and .99 < math.hypot(grid.info.origin.orientation.x,grid.info.origin.orientation.y,
+                                     grid.info.origin.orientation.z,grid.info.origin.orientation.w) < 1.01)
 
     def build_planner_grid(self, grid: OccupancyGrid) -> PlannerGrid:
         width = grid.info.width
@@ -3626,7 +3879,7 @@ class LidarOpenSpaceExplorer(Node):
         return list(range(lo, hi + 1))
 
     def index_for_angle(self, scan: LaserScan, angle_rad: float):
-        if angle_rad < scan.angle_min or angle_rad > scan.angle_max:
+        if not min(scan.angle_min,scan.angle_max) <= angle_rad <= max(scan.angle_min,scan.angle_max):
             return None
         index = int(round((angle_rad - scan.angle_min) / scan.angle_increment))
         if index < 0 or index >= len(scan.ranges):
@@ -3647,20 +3900,21 @@ class LidarOpenSpaceExplorer(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = LidarOpenSpaceExplorer()
+    node = None
     try:
+        node = LidarOpenSpaceExplorer()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         try:
-            if rclpy.ok():
+            if node is not None and rclpy.ok():
                 node.cmd_pub.publish(Twist())
         except Exception:
             pass
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

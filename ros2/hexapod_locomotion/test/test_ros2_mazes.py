@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(os.getenv('RUN_HEXAPOD_MAZE_TESTS') != '1',
                                 reason='Enable in a ROS 2 workspace.')
 rclpy = pytest.importorskip('rclpy')
 np = pytest.importorskip('numpy')
-from geometry_msgs.msg import TransformStamped, Twist
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -66,15 +66,20 @@ def geometry(name):
     return free, centers, center('S'), center('E')
 
 
-def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=False, home=False):
+def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=False, home=False, disturbance=None, dt=DT):
     free, centers, start, exit_xy = geometry(name)
     h, w = free.shape
     observed = np.where(free, 0, 100).astype(np.int8) if known else np.full(free.shape, -1, np.int8)
     pos, yaw = start.copy(), heading
+    odom_pos, odom_yaw = pos.copy(), yaw
+    traction,cross,drift,jam = disturbance or (1.,0.,0.,'none')
+    max_yaw_error, attempts, released = 0.,0,False
     rng = np.random.default_rng(42)
     params = {'publish_target_markers': False, 'scan_timeout_sec': 2.0,
               'frontier_failure_memory_enabled': True, 'frontier_suppression_duration_sec': 5.0}
     params.update(overrides or {})
+    if disturbance is not None:
+        params['require_scan_pose_feedback'] = True
     rclpy.init(args=['--ros-args', '--log-level', os.getenv('MAZE_LOG_LEVEL', 'error'), *[
         item for key, value in params.items() for item in
         ('-p', f'{key}:={str(value).lower() if isinstance(value, bool) else value}')]])
@@ -91,6 +96,7 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
     clock._set_ros_time_is_active(True)
     scans = probe.create_publisher(LaserScan, '/scan', qos_profile_sensor_data)
     maps = probe.create_publisher(OccupancyGrid, '/map', 10)
+    scan_pose_pub = probe.create_publisher(PoseWithCovarianceStamped, '/pose', 10)
     static = StaticTransformBroadcaster(probe)
     dynamic = TransformBroadcaster(probe)
     marker = probe.create_publisher(String, '/qr_code/marker_state',
@@ -109,6 +115,10 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
     traveled = 0.
     stopped = 0
     exit_time = None
+    previous_v = np.zeros(2)
+    previous_moving = False
+    stop_starts = 0
+    max_accel = 0.
 
     def pump(predicate):
         end = time.monotonic() + 4
@@ -128,8 +138,8 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
                 else:
                     free[30:32, 2:2+TILE] = False
                 wall_centers = (np.argwhere(~free)[:, ::-1]+.5)*RES
-            stamp = Time(seconds=100 + step*DT, clock_type=ClockType.ROS_TIME).to_msg()
-            clock.set_ros_time_override(Time(seconds=100 + step*DT, clock_type=ClockType.ROS_TIME))
+            stamp = Time(seconds=100 + step*dt, clock_type=ClockType.ROS_TIME).to_msg()
+            clock.set_ros_time_override(Time(seconds=100 + step*dt, clock_type=ClockType.ROS_TIME))
             rays = pos + depths[None,:,None]*np.stack((np.cos(angles+yaw), np.sin(angles+yaw)), axis=-1)[:,None,:]
             ij = np.floor(rays/RES).astype(int)
             x, y = ij[:,:,0], ij[:,:,1]
@@ -145,7 +155,7 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
                 if np.linalg.norm(pos-center) <= .40:
                     visited.add(i)
             if exit_time is None and np.linalg.norm(pos-exit_xy) <= .40:
-                exit_time = step*DT
+                exit_time = step*dt
             if min_clearance < .30:
                 break
 
@@ -168,13 +178,23 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
             maps.publish(grid)
             tf = TransformStamped()
             tf.header.frame_id, tf.header.stamp, tf.child_frame_id = 'map', stamp, 'base_link'
-            tf.transform.translation.x, tf.transform.translation.y = map(float, pos)
-            tf.transform.rotation.z, tf.transform.rotation.w = math.sin(yaw/2), math.cos(yaw/2)
+            tf_pos,tf_yaw = (odom_pos,odom_yaw) if jam == 'biased_odom' else (pos,yaw)
+            tf.transform.translation.x, tf.transform.translation.y = map(float, tf_pos)
+            tf.transform.rotation.z, tf.transform.rotation.w = math.sin(tf_yaw/2),math.cos(tf_yaw/2)
+            if disturbance is not None and step % 3 == 0 and not (jam == 'lost_feedback' and step >= 30):
+                estimate = PoseWithCovarianceStamped()
+                estimate.header.frame_id,estimate.header.stamp = 'map',stamp
+                estimate.pose.pose.position.x,estimate.pose.pose.position.y = map(float,pos)
+                estimate.pose.pose.orientation.z,estimate.pose.pose.orientation.w = math.sin(yaw/2),math.cos(yaw/2)
+                estimate.pose.covariance[0] = estimate.pose.covariance[7] = estimate.pose.covariance[35] = .01
+                scan_pose_pub.publish(estimate)
             dynamic.sendTransform(tf)
             pump(lambda: explorer.latest_scan is not None and explorer.latest_scan.header.stamp == stamp
                  and explorer.latest_map is not None and explorer.latest_map.header.stamp == stamp
                  and explorer.tf_buffer.can_transform('map','base_link',Time.from_msg(stamp))
                  and explorer.tf_buffer.can_transform('base_link','laser',Time.from_msg(stamp)))
+            if disturbance is not None and step % 3 == 0 and not (jam == 'lost_feedback' and step >= 30):
+                pump(lambda: explorer.scan_pose is not None and explorer.scan_pose[1].to_msg() == stamp)
             if home and step == 0:
                 marker.publish(String(data=json.dumps({'frame_id':'map', 'markers': {
                     'exit': {'x':float(exit_xy[0]), 'y':float(exit_xy[1])}}})))
@@ -184,14 +204,33 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
             explorer.control_loop()
             pump(lambda: len(commands) > old)
             command = commands[-1]
-            dx, dy = command.linear.x*DT, command.linear.y*DT
+            v = np.array([command.linear.x,command.linear.y])
+            moving_now = bool(np.linalg.norm(v) > 1e-6 or abs(command.angular.z) > 1e-6)
+            if previous_moving and not moving_now and exit_time is None:
+                stop_starts += 1
+            if moving_now:
+                max_accel = max(max_accel,float(np.linalg.norm(v-previous_v))/dt)
+            previous_v,previous_moving = v,moving_now
+            dx, dy = command.linear.x*dt, command.linear.y*dt
             assert all(math.isfinite(v) for v in (dx, dy, command.angular.z))
-            pos += np.array([math.cos(yaw)*dx - math.sin(yaw)*dy,
-                             math.sin(yaw)*dx + math.cos(yaw)*dy])
-            yaw += command.angular.z*DT
-            traveled += math.hypot(dx,dy)
+            attempts = max(attempts,explorer.recovery_attempts)
+            if jam == 'temporary' and explorer.recovery is not None and abs(dx)+abs(dy) > 1e-6:
+                released = True
+            frozen = (step >= 25 and (jam in ('permanent','spin_jam','biased_odom') or
+                       (jam == 'temporary' and not released))) or (jam == 'intermittent' and step % 32 < 5)
+            actual_x = 0. if frozen else traction*dx-cross*dy
+            actual_y = 0. if frozen else traction*dy+cross*dx
+            pos += np.array([math.cos(yaw)*actual_x-math.sin(yaw)*actual_y,
+                             math.sin(yaw)*actual_x+math.cos(yaw)*actual_y])
+            odom_pos += np.array([math.cos(odom_yaw)*dx-math.sin(odom_yaw)*dy,
+                                  math.sin(odom_yaw)*dx+math.cos(odom_yaw)*dy])
+            odom_yaw += command.angular.z*dt
+            moving = abs(dx)+abs(dy)+abs(command.angular.z) > 1e-6
+            yaw += (command.angular.z + (drift if moving else 0.))*dt
+            max_yaw_error = max(max_yaw_error,abs(math.atan2(math.sin(yaw-heading),math.cos(yaw-heading))))
+            traveled += math.hypot(actual_x,actual_y)
             stopped = stopped + 1 if abs(dx)+abs(dy)+abs(command.angular.z) < 1e-7 else 0
-            if stopped >= 30 or (not home and exit_time is not None and
+            if stopped >= math.ceil(30/dt) or (not home and exit_time is not None and
                                  (len(visited) == len(centers) or name == 'blocked_branch')):
                 break
         return {'case': name, 'known': known, 'heading': heading, 'noise': noise, 'home': home,
@@ -199,7 +238,10 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
                 'exit_time_s': exit_time, 'center_coverage': f'{len(visited)}/{len(centers)}',
                 'observed_free_pct': round(100*np.count_nonzero((observed==0)&free)/free.sum(),1),
                 'minimum_clearance_m': round(min_clearance,3), 'travel_m': round(traveled,2),
-                'elapsed_s': step*DT, 'stopped_ticks': stopped, 'final_xy': pos.round(2).tolist(), 'exit_distance_m': round(float(np.linalg.norm(pos-exit_xy)),3)}
+                'elapsed_s': step*dt, 'stopped_ticks': stopped, 'final_xy': pos.round(2).tolist(), 'exit_distance_m': round(float(np.linalg.norm(pos-exit_xy)),3),
+                'recovery_attempts': attempts,'fault':explorer.navigation_fault,
+                'yaw_error_deg':round(math.degrees(max_yaw_error),2), 'jam_released':released,
+                'stops_before_exit':stop_starts,'max_command_accel_mps2':round(max_accel,4)}
     finally:
         explorer.destroy_node()
         probe.destroy_node()
@@ -241,6 +283,47 @@ def test_known_marker_goal(name):
         assert not result['mission_done'] and result['travel_m'] == 0., result
     else:
         assert result['mission_done'] and .35 <= result['exit_distance_m'] <= .85, result
+
+
+@pytest.mark.parametrize('maze,disturbance',[
+    ('straight',(.60,0.,.015,'none')),        # CCW drift and longitudinal slip
+    ('corner',(.65,.15,-.015,'none')),       # CW drift with lateral slip
+    ('dead_end',(.70,-.12,.012,'none')),
+    ('T_branch',(.55,.18,.018,'none')),
+    ('loop',(.65,-.12,-.015,'intermittent')),
+    ('diagonal',(.45,.12,.012,'none')),
+    ('straight',(1.,0.,0.,'temporary')),
+])
+def test_traction_and_yaw_disturbances(maze,disturbance):
+    result = checked(simulate(maze,limit=3000,disturbance=disturbance))
+    assert result['reached_exit'] and not result['fault'], result
+    if disturbance[3] == 'temporary':
+        assert result['recovery_attempts'] and result['jam_released'], result
+    else:
+        assert result['yaw_error_deg'] < 25., result
+
+
+@pytest.mark.parametrize('jam',['permanent','spin_jam','biased_odom','lost_feedback'])
+def test_unrecoverable_motion_stops(jam):
+    result = checked(simulate('straight',limit=300,disturbance=(1.,0.,.012 if jam=='spin_jam' else 0.,jam)))
+    assert not result['reached_exit'] and result['fault'] and result['stopped_ticks'] == 30, result
+
+
+@pytest.mark.parametrize('maze,heading,disturbance',[
+    ('T_branch',-math.pi/2,(.70,.15,-.02,'none')),
+    ('diagonal',math.pi,(.55,-.15,.018,'none')),
+    ('blocked_branch',math.pi/2,(.70,.12,.015,'none')),
+])
+def test_combined_noise_heading_and_slippage(maze,heading,disturbance):
+    result = checked(simulate(maze,limit=3000,heading=heading,noise=True,disturbance=disturbance))
+    assert result['reached_exit'] and not result['fault'], result
+
+
+@pytest.mark.parametrize('drift',[.07,-.07])
+def test_yaw_disturbance_beyond_control_authority(drift):
+    result = checked(simulate('straight',limit=400,disturbance=(.9,0.,drift,'none')))
+    assert not result['reached_exit'], result
+    assert result['fault'] and result['stopped_ticks'] == 30, result
 
 
 if __name__ == '__main__':

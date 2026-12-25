@@ -14,8 +14,9 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get('RUN_HEXAPOD_ROS_TESTS') != '1',
                                 reason='Set RUN_HEXAPOD_ROS_TESTS=1 in a built ROS 2 workspace.')
 rclpy = pytest.importorskip('rclpy')
-from geometry_msgs.msg import TransformStamped, Twist
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped, Twist
 from nav_msgs.msg import OccupancyGrid, Odometry
+from rcl_interfaces.srv import GetParameters
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import JointState, LaserScan
 from std_msgs.msg import String
@@ -151,10 +152,18 @@ def test_exploration_real_scan_and_slam(probe):
         commands = listen(probe, Twist, '/cmd_vel')
         targets = listen(probe, JointState, '/servo_targets')
         maps = listen(probe, OccupancyGrid, '/map')
+        scan_poses = listen(probe, PoseWithCovarianceStamped, '/pose')
         publisher = probe.create_publisher(LaserScan, '/scan', qos_profile_sensor_data)
         wait(probe, lambda: graph_has(probe, 'lidar_open_space_explorer', 'locomotion',
                                       'servo_driver', 'slam_toolbox') and commands and targets)
-        wait(probe, lambda: bool(maps and maps[-1].info.width > 0 and
+        for node_name, parameter in [('locomotion','external_heading_control'),
+                                     ('lidar_open_space_explorer','require_scan_pose_feedback')]:
+            params = probe.create_client(GetParameters, f'/{node_name}/get_parameters')
+            wait(probe, params.service_is_ready)
+            result = params.call_async(GetParameters.Request(names=[parameter]))
+            wait(probe, result.done)
+            assert result.result().values[0].bool_value
+        wait(probe, lambda: bool(scan_poses and maps and maps[-1].info.width > 0 and
                                 any(v >= 65 for v in maps[-1].data) and
                                 any(v == 0 for v in maps[-1].data)),
              seconds=35, publish=lambda: publisher.publish(synthetic_scan(probe, room=True)))
@@ -162,7 +171,21 @@ def test_exploration_real_scan_and_slam(probe):
              publish=lambda: publisher.publish(synthetic_scan(probe, room=True)))
         wait(probe, lambda: len(commands) >= 5 and not any(moving(c) for c in commands[-5:]),
              publish=lambda: publisher.publish(synthetic_scan(probe, obstacle=True)))
-        # Resume fresh scans after blockage, then stop publishing to exercise timeout.
+        # Intrusion inside the modeled body latches a stop until an operator clears it.
+        reset = probe.create_client(Trigger, '/lidar_open_space_explorer/reset_navigation_fault')
+        wait(probe, reset.service_is_ready)
+        future = reset.call_async(Trigger.Request())
+        wait(probe, future.done, publish=lambda: publisher.publish(synthetic_scan(probe, obstacle=True)))
+        assert not future.result().success
+        wait(probe, lambda: len(commands) >= 10 and not any(moving(c) for c in commands[-5:]),
+             publish=lambda: publisher.publish(synthetic_scan(probe)))
+        for _ in range(3):
+            publisher.publish(synthetic_scan(probe))
+            rclpy.spin_once(probe, timeout_sec=.1)
+        future = reset.call_async(Trigger.Request())
+        wait(probe, future.done, publish=lambda: publisher.publish(synthetic_scan(probe)))
+        assert future.result().success
+        # Resume only after reset, then stop publishing to exercise timeout.
         wait(probe, lambda: moving(commands[-1]), publish=lambda: publisher.publish(synthetic_scan(probe)))
         wait(probe, lambda: len(commands) >= 5 and not any(moving(c) for c in commands[-5:]))
         assert all(len(m.position) == 18 for m in targets)
@@ -362,7 +385,8 @@ def test_live_qr_marker_time_and_frame_association(probe):
         camera_tf.transform.rotation.z = .5
         camera_tf.transform.rotation.w = .5
         static.sendTransform([map_tf, camera_tf])
-        wait(probe, lambda: graph_has(probe, 'qr_wall_marker') and states)
+        wait(probe, lambda: graph_has(probe, 'qr_wall_marker', 'qr_code_detector') and states
+             and probe.count_subscribers('/image_raw') > 0)
         assert json.loads(states[-1].data)['markers'] == {}
         text_pub.publish(String(data='red'))
 

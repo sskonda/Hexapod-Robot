@@ -369,15 +369,16 @@ class QrCodeDetectorNode(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = QrCodeDetectorNode()
+    node = None
     try:
+        node = QrCodeDetectorNode()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

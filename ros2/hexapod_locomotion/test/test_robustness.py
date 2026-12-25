@@ -156,7 +156,7 @@ def modules(monkeypatch):
     module('sensor_msgs.msg', Imu=lambda: imu(), JointState=joint, LaserScan=scan,
            MagneticField=lambda: NS(header=header(), magnetic_field=vector(), magnetic_field_covariance=[0.]*9),
            CameraInfo=NS, Image=NS)
-    module('geometry_msgs.msg', Twist=Twist, Vector3=vector, Point=vector,
+    module('geometry_msgs.msg', Twist=Twist, Vector3=vector, Point=vector, PoseWithCovarianceStamped=NS,
            TransformStamped=lambda: NS(header=header(), child_frame_id='', transform=NS(translation=vector(), rotation=quaternion())))
     module('nav_msgs.msg', Odometry=odom, OccupancyGrid=grid)
     status = lambda: NS(values=[], level=0, message='', name='', hardware_id='')
@@ -551,3 +551,299 @@ def test_real_opencv_qr_detection_and_stamped_observation(modules, monkeypatch):
     detector.publish_observation(image,'red',polygons[texts.index('red')])
     assert len(detector.observation_pub.messages)==1
     sys.modules.pop(fullname,None)
+
+
+@pytest.mark.parametrize('fault', [
+    'zero', 'negative', 'below_min', 'negative_inf', 'all_nan', 'blind_sector', 'seam_gap',
+    'partial_fov', 'zero_increment', 'nan_increment', 'invalid_angle_max', 'large_step',
+    'range_min_inside_radius', 'range_max_too_short', 'future', 'old_receipt', 'old_header',
+    'missing_tf', 'invalid_rotation', 'invalid_tf_translation', 'empty',
+])
+def test_navigation_rejects_bad_scan(modules, fault, monkeypatch):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    msg = scan()
+    if fault == 'zero': msg.ranges[180] = 0.
+    elif fault == 'negative': msg.ranges[180] = -.1
+    elif fault == 'below_min': msg.ranges[180] = .1
+    elif fault == 'negative_inf': msg.ranges[180] = -math.inf
+    elif fault == 'all_nan': msg.ranges = [math.nan]*360
+    elif fault == 'blind_sector': msg.ranges[100:115] = [math.nan]*15
+    elif fault == 'seam_gap': msg.ranges[:6] = msg.ranges[-6:] = [math.nan]*6
+    elif fault == 'partial_fov': msg.ranges = msg.ranges[:90]
+    elif fault == 'zero_increment': msg.angle_increment = 0.
+    elif fault == 'nan_increment': msg.angle_increment = math.nan
+    elif fault == 'invalid_angle_max': msg.angle_max = math.nan
+    elif fault == 'large_step': msg.angle_increment = .2
+    elif fault == 'range_min_inside_radius': msg.range_min = .4
+    elif fault == 'range_max_too_short': msg.range_max = .2
+    elif fault == 'future': msg.header = header(node.ns+10**9,'laser')
+    elif fault == 'old_header': msg.header = header(0,'laser')
+    elif fault == 'missing_tf': node.tf_buffer.fail = True
+    elif fault == 'invalid_rotation': node.tf_buffer.laser = quaternion(w=0.)
+    elif fault == 'invalid_tf_translation':
+        original = node.tf_buffer.lookup_transform
+        def invalid(*args):
+            tf = original(*args)
+            tf.transform.translation.x = math.nan
+            return tf
+        monkeypatch.setattr(node.tf_buffer,'lookup_transform',invalid)
+    elif fault == 'empty': msg.ranges = []
+    node.scan_callback(msg)
+    if fault == 'old_receipt':
+        node.latest_scan_time = Time(0)
+    assert node.scan_points() is None
+    assert not node.safe_motion(twist(.01))
+    node.publish_motion(twist(.01))
+    assert not node.cmd_is_nonzero(node.cmd_pub.messages[-1])
+
+
+@pytest.mark.parametrize('direction', range(16))
+def test_collision_envelope_all_directions(modules, direction):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.scan_callback(scan())
+    theta = direction*math.pi/8
+    cmd = twist(.01*math.cos(theta),.01*math.sin(theta))
+    assert node.safe_motion(cmd)
+    # An obstacle at every bearing inside the modeled body must stop ANY motion.
+    for beam in range(360):
+        points = [(math.cos(beam*math.pi/180)*.25,math.sin(beam*math.pi/180)*.25)]
+        assert not node.safe_motion(cmd,points)
+    # In the inflated margin, a recovery may only move strictly away.
+    toward = (.39*math.cos(theta),.39*math.sin(theta))
+    away = (-toward[0],-toward[1])
+    assert not node.safe_motion(cmd,[toward],retreat=True)
+    assert not node.safe_motion(cmd,[away])
+    assert node.safe_motion(cmd,[away],retreat=True)
+    assert not node.safe_motion(twist(z=.02),[away],retreat=True)
+
+
+def test_random_swept_motion_against_independent_samples(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.scan_callback(scan())
+    rng = random.Random(2027)
+    horizon = node.scan_timeout_sec+.5+1/node.cmd_vel_rate_hz
+    for _ in range(3000):
+        vx,vy = rng.uniform(-.018,.018),rng.uniform(-.012,.012)
+        angle,distance = rng.uniform(-math.pi,math.pi),rng.uniform(.25,.55)
+        obstacle = (distance*math.cos(angle),distance*math.sin(angle))
+        cmd = twist(vx,vy)
+        # Independent dense time sampling; safety guard must never accept an intersecting footprint.
+        intersect = any(math.dist(obstacle,(vx*horizon*i/256,vy*horizon*i/256)) <= .40
+                        for i in range(257))
+        assert not (intersect and node.safe_motion(cmd,[obstacle]))
+        if distance > .40+math.hypot(vx,vy)*horizon:
+            assert node.safe_motion(cmd,[obstacle])
+
+
+@pytest.mark.parametrize('cmd', [twist(.019),twist(y=-.013),twist(z=.041),twist(math.nan),
+                                 twist(y=math.inf),twist(z=-math.inf)])
+def test_command_bounds(modules,cmd):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.scan_callback(scan())
+    assert not node.safe_motion(cmd)
+
+
+@pytest.mark.parametrize('condition', ['wrong_frame','bad_value','bad_origin','bad_rotation',
+                                       'empty','negative_resolution','future','stale'])
+def test_invalid_or_stale_map_fails_closed(modules, condition):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    msg = grid()
+    if condition == 'wrong_frame': msg.header.frame_id = 'odom'
+    elif condition == 'bad_value': msg.data[0] = 101
+    elif condition == 'bad_origin': msg.info.origin.position.x = math.nan
+    elif condition == 'bad_rotation': msg.info.origin.orientation.w = 0.
+    elif condition == 'empty': msg.data = []
+    elif condition == 'negative_resolution': msg.info.resolution = -.05
+    elif condition == 'future': msg.header.stamp = Time(node.ns+10**9).to_msg()
+    elif condition == 'stale': msg.header.stamp = Time(-10**10).to_msg()
+    node.map_callback(msg)
+    assert not node.map_is_fresh()
+
+
+def recovery_node(modules, monkeypatch):
+    Node.overrides = {'publish_target_markers':False,'scan_timeout_sec':2.0}
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    # Use a fixed, known-clear map and deliberately freeze or advance actual pose.
+    g = grid(80,80,.1)
+    node.tf_buffer.pose = (4.,4.,0.)
+    monkeypatch.setattr(node,'frontier_control',lambda: twist(.018))
+    monkeypatch.setattr(node,'clear_target_markers',lambda: None)
+    monkeypatch.setattr(node,'publish_reactive_markers',lambda *_: None)
+    def step(values=None, pose=None, map_fresh=True, tf_fresh=True, scan_fresh=True):
+        node.ns += 10**9
+        if pose is not None:
+            node.tf_buffer.pose = pose
+        if tf_fresh:
+            node.tf_buffer.stamp = node.ns
+        if map_fresh:
+            g.header = header(node.ns,'map')
+            node.map_callback(g)
+        if scan_fresh:
+            node.scan_callback(scan(node.ns,values))
+        node.control_loop()
+        return node.cmd_pub.messages[-1]
+    return node,step
+
+
+@pytest.mark.parametrize('jam',['temporary','permanent'])
+def test_recovery_motion_feedback_and_retry_budget(modules,monkeypatch,jam):
+    node,step = recovery_node(modules,monkeypatch)
+    first_recovery = False
+    for _ in range(70):
+        command = step()
+        if node.recovery is not None:
+            first_recovery = True
+            if jam == 'temporary':
+                x,y,yaw = node.tf_buffer.pose
+                node.tf_buffer.pose = (x+command.linear.x,y+command.linear.y,yaw+command.angular.z)
+        elif jam == 'temporary' and first_recovery and not node.navigation_fault:
+            x,y,yaw = node.tf_buffer.pose
+            node.tf_buffer.pose = (x+command.linear.x,y+command.linear.y,yaw+command.angular.z)
+    assert first_recovery
+    if jam == 'permanent':
+        assert node.navigation_fault and node.recovery_attempts == 2
+        assert not node.cmd_is_nonzero(step())
+    else:
+        assert not node.navigation_fault and node.recovery is None
+        assert node.recovery_attempts == 0 and node.tf_buffer.pose[0] > 4.2
+
+
+def test_hard_collision_latches_until_clear_reset(modules,monkeypatch):
+    node,step = recovery_node(modules,monkeypatch)
+    assert node.cmd_is_nonzero(step())
+    assert not node.cmd_is_nonzero(step([.25]*360))
+    assert 'footprint' in node.navigation_fault and not node.reset_navigation_fault(None,NS()).success
+    assert not node.cmd_is_nonzero(step())
+    assert node.reset_navigation_fault(None,NS()).success
+    assert node.cmd_is_nonzero(step())
+
+
+def test_surrounded_stops_without_blind_recovery(modules,monkeypatch):
+    node,step = recovery_node(modules,monkeypatch)
+    for _ in range(10):
+        assert not node.cmd_is_nonzero(step([.35]*360))
+    assert node.navigation_fault and node.recovery_attempts == 0
+
+
+@pytest.mark.parametrize('fault',['scan_loss','map_loss','tf_loss','pose_jump','contact','disabled'])
+def test_recovery_interruptions(modules,monkeypatch,fault):
+    node,step = recovery_node(modules,monkeypatch)
+    for _ in range(16):
+        step()
+        if node.recovery is not None:
+            break
+    assert node.recovery is not None
+    if fault == 'scan_loss':
+        node.latest_scan_time = Time(0)
+        cmd = step(scan_fresh=False)
+    elif fault == 'map_loss':
+        node.latest_map_time = Time(0)
+        cmd = step(map_fresh=False)
+    elif fault == 'tf_loss':
+        node.tf_buffer.stamp = 0
+        cmd = step(tf_fresh=False)
+    elif fault == 'pose_jump':
+        cmd = step(pose=(5.,4.,0.))
+    elif fault == 'contact':
+        cmd = step([.25]*360)
+    else:
+        node.enabled = False
+        cmd = step()
+    assert not node.cmd_is_nonzero(cmd) and node.navigation_fault and node.recovery is None
+
+
+def test_pose_jump_and_stale_tf_stop_without_recovery(modules,monkeypatch):
+    node,step = recovery_node(modules,monkeypatch)
+    assert node.cmd_is_nonzero(step())
+    assert not node.cmd_is_nonzero(step(pose=(5.,4.,0.)))
+    assert not node.navigation_fault and node.recovery is None
+    node.ns += 10**10
+    node.tf_buffer.stamp = 0
+    assert not node.cmd_is_nonzero(step(tf_fresh=False))
+    assert node.recovery is None
+
+
+def test_map_disallows_recovery_through_unknown_cells(modules,monkeypatch):
+    node,step = recovery_node(modules,monkeypatch)
+    step()
+    node.latest_map.data = [-1]*len(node.latest_map.data)
+    node.planner_cache = None
+    node.start_recovery(node.robot_pose_in_map(),node.scan_points(),twist(.018))
+    assert node.recovery is None and node.navigation_fault
+
+
+@pytest.mark.parametrize('yaw_error',[.1,-.1,.4,-.4])
+def test_map_heading_correction_has_correct_sign_and_is_bounded(modules,monkeypatch,yaw_error):
+    node,step = recovery_node(modules,monkeypatch)
+    step()
+    cmd = step(pose=(4.,4.,yaw_error))
+    assert math.copysign(1,cmd.angular.z) == -math.copysign(1,yaw_error)
+    assert abs(cmd.angular.z) <= node.max_turn_rate_rad_s
+    if abs(yaw_error) > .35:
+        assert cmd.linear.x == cmd.linear.y == 0.
+    else:
+        assert cmd.linear.x > 0.
+
+
+def test_external_heading_control_disables_hidden_gait_correction(modules,monkeypatch):
+    Node.overrides = {'use_imu':True,'external_heading_control':True,'publish_yaw_hold_diagnostics':False}
+    node = modules.locomotion.LocomotionNode()
+    node.imu_callback(imu(gyro=.1))
+    node.heading_hold_target_rad = -.3
+    node.cmd_vel_callback(twist(.018))
+    assert node.active_motion_command(.02) == (.018,0.,0.)
+    node.cmd_vel_callback(twist(.018,z=-.03))
+    assert node.active_motion_command(.02) == (.018,0.,-.03)
+
+
+def test_scan_matched_pose_rejects_replays_invalid_covariance_and_wrong_frame(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    def msg(stamp, x=4., frame='map', covariance=.02):
+        cov = [covariance]*36
+        return NS(header=header(stamp,frame),pose=NS(pose=NS(position=vector(x,4.),
+                                                             orientation=quaternion()),covariance=cov))
+    node.scan_pose_callback(msg(node.ns))
+    assert node.scan_pose[0] == (4.,4.,0.)
+    node.scan_pose_callback(msg(node.ns,9.))
+    assert node.scan_pose[0][0] == 4.
+    node.ns += 10**9
+    node.scan_pose_callback(msg(node.ns,9.,frame='odom'))
+    node.scan_pose_callback(msg(node.ns,9.,covariance=math.nan))
+    node.scan_pose_callback(msg(node.ns,9.,covariance=-1.))
+    assert node.scan_pose[0][0] == 4.
+    node.scan_pose_callback(msg(node.ns,4.05))
+    assert node.scan_pose[0][0] == 4.05
+    node.require_scan_pose_feedback = True
+    assert node.feedback_pose((5.,4.,0.)) == (4.05,4.,0.)
+    node.ns += 11*10**9
+    assert node.feedback_pose((5.,4.,0.),fresh=True) is None
+
+
+def test_random_curved_swept_footprint(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.scan_callback(scan())
+    rng = random.Random(54321)
+    horizon = node.scan_timeout_sec+.5+1/node.cmd_vel_rate_hz
+    for _ in range(2000):
+        vx,vy = rng.uniform(-.018,.018),rng.uniform(-.012,.012)
+        wz = rng.choice((-1,1))*rng.uniform(.001,.04)
+        angle,distance = rng.uniform(-math.pi,math.pi),rng.uniform(.35,.55)
+        obstacle = (distance*math.cos(angle),distance*math.sin(angle))
+        hit = False
+        for i in range(257):
+            theta = wz*horizon*i/256
+            x = (vx*math.sin(theta)+vy*(math.cos(theta)-1))/wz
+            y = (vx*(1-math.cos(theta))+vy*math.sin(theta))/wz
+            if math.dist(obstacle,(x,y)) <= .4:
+                hit = True
+                break
+        assert not (hit and node.safe_motion(twist(vx,vy,wz),[obstacle]))
+
+
+def test_invalid_command_does_not_trigger_recovery(modules,monkeypatch):
+    node,step = recovery_node(modules,monkeypatch)
+    step()
+    monkeypatch.setattr(node,'frontier_control',lambda: twist(.03,z=math.nan))
+    for _ in range(20):
+        assert not node.cmd_is_nonzero(step())
+    assert node.recovery is None and not node.navigation_fault

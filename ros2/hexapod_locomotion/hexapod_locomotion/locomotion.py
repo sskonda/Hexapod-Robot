@@ -110,6 +110,7 @@ class LocomotionNode(Node):
         super().__init__('locomotion')
 
         self.declare_parameter('use_imu', False)
+        self.declare_parameter('external_heading_control', False)
         self.declare_parameter('imu_timeout_sec', 0.25)
         for axis in ('roll', 'pitch', 'yaw'):
             self.declare_parameter('imu_' + axis, 0.0)
@@ -162,6 +163,7 @@ class LocomotionNode(Node):
         self.declare_parameter('debug_logging', True)
         self.declare_parameter('publish_yaw_hold_diagnostics', True)
         self.use_imu = bool(self.get_parameter('use_imu').value)
+        self.external_heading_control = bool(self.get_parameter('external_heading_control').value)
         self.balance_gain = float(self.get_parameter('balance_gain').value)
         self.gait = str(self.get_parameter('gait').value).strip().lower()
         self.control_rate_hz = max(1.0, float(self.get_parameter('control_rate_hz').value))
@@ -665,7 +667,7 @@ class LocomotionNode(Node):
             return 0.0, 0.0, 0.0
         x, y, yaw = self.cmd_linear_x_mps, self.cmd_linear_y_mps, self.cmd_yaw_rate_rad_s
         trusted, heading, rate = self._active_yaw_estimate()
-        if (not self.use_imu or not trusted or abs(yaw) > 1e-6
+        if (self.external_heading_control or not self.use_imu or not trusted or abs(yaw) > 1e-6
                 or abs(x) + abs(y) < 1e-6 or not (self.yaw_kp or self.yaw_ki or self.yaw_kd)):
             self._reset_heading_hold_state('pass_through')
             self.last_heading_hold_mode = 'manual_yaw' if abs(yaw) > 1e-6 else 'open_loop'

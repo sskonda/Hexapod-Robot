@@ -24,6 +24,7 @@ def generate_launch_description():
     base_frame_id = LaunchConfiguration('base_frame_id')
     publish_odom_tf = LaunchConfiguration('publish_odom_tf')
     use_imu = LaunchConfiguration('use_imu')
+    external_heading_control = LaunchConfiguration('external_heading_control')
     use_imu_for_odom = LaunchConfiguration('use_imu_for_odom')
     locomotion_debug_logging = LaunchConfiguration('locomotion_debug_logging')
     locomotion_publish_yaw_hold_diagnostics = LaunchConfiguration(
@@ -154,6 +155,7 @@ def generate_launch_description():
             default_value='true',
             description='Publish the odom to base_link TF from locomotion.',
         ),
+        DeclareLaunchArgument('external_heading_control', default_value='false'),
         DeclareLaunchArgument(
             'use_imu',
             default_value='false',
@@ -402,6 +404,7 @@ def generate_launch_description():
                 str(config_dir / 'locomotion.yaml'),
                 {
                     'use_imu': use_imu,
+                    'external_heading_control': external_heading_control,
                     'imu_roll': imu_roll, 'imu_pitch': imu_pitch, 'imu_yaw': imu_yaw,
                     'yaw_kp': yaw_kp,
                     'yaw_correction_gain': yaw_correction_gain,

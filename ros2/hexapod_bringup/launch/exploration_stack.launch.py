@@ -912,6 +912,7 @@ def generate_launch_description():
                 'map_frame': map_frame,
                 'lidar_serial_port': lidar_serial_port,
                 'locomotion_use_imu': locomotion_use_imu,
+                'external_heading_control': 'true',
                 'locomotion_use_imu_for_odom': locomotion_use_imu_for_odom,
                 'locomotion_debug_logging': locomotion_debug_logging,
                 'locomotion_publish_yaw_hold_diagnostics': (
@@ -1020,6 +1021,7 @@ def generate_launch_description():
                 'search_strategy': strategy,
                 'reactive_fallback': explorer_reactive_fallback,
                 'map_timeout_sec': explorer_map_timeout_sec,
+                'require_scan_pose_feedback': enable_slam_toolbox,
                 'scan_timeout_sec': explorer_scan_timeout_sec,
                 'use_tf_for_scan_frame': explorer_use_tf_for_scan_frame,
                 'scan_yaw_offset_deg': explorer_scan_yaw_offset_deg,
