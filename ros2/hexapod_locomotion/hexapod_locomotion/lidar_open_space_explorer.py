@@ -256,6 +256,8 @@ class LidarOpenSpaceExplorer(Node):
         self.current_frontier = None
         self.current_path_index = 0
         self.last_frontier_plan_time = None
+        self.frontier_exhausted = False
+        self.exploration_complete_since = None
         self.frontier_progress_best_distance_m = None
         self.frontier_progress_last_time_sec = 0.0
         self.frontier_progress_waypoint_index = -1
@@ -307,6 +309,7 @@ class LidarOpenSpaceExplorer(Node):
         self.max_turn_accel_rad_s2 = max(.001,float(self.get_parameter('max_turn_accel_rad_s2').value))
 
         self.cmd_pub = self.create_publisher(Twist, self.cmd_vel_topic, 10)
+        self.navigation_state_pub = self.create_publisher(String, '/explorer/navigation_state', 10)
         self.marker_pub = self.create_publisher(MarkerArray, self.target_marker_topic, 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -1024,6 +1027,8 @@ class LidarOpenSpaceExplorer(Node):
         if (not self.valid_grid(msg) or msg.header.frame_id != self.map_frame
                 or any(not -1 <= v <= 100 for v in msg.data)):
             self.planner_cache = None
+            self.exploration_complete_since = None
+            self.frontier_exhausted = False
             self.latest_map = None
             self.clear_current_frontier()
             self.clear_home_target()
@@ -1031,9 +1036,13 @@ class LidarOpenSpaceExplorer(Node):
         if (self.latest_map is None or msg.data != self.latest_map.data
                 or self.map_geometry_signature(msg) != self.map_geometry_signature(self.latest_map)):
             self.planner_cache = None
+            self.frontier_exhausted = False
+            if self.exploration_complete_since is not None:
+                self.last_frontier_plan_time = None  # Recheck before continuing to show green.
         self.latest_map = msg
         self.latest_map_time = self.get_clock().now()
         if self.ensure_visited_grid(msg):
+            self.exploration_complete_since = None
             self.clear_current_frontier()
             self.clear_home_target()
 
@@ -1286,6 +1295,7 @@ class LidarOpenSpaceExplorer(Node):
         if response.success:
             self.navigation_fault = ''
             self.navigation_heading = None
+            self.exploration_complete_since = None
             self.recovery = self.recovery_anchor = self.recovery_direction = None
             self.recovery_attempts = 0
             self.motion_sample = self.progress_xy = self.blocked_since = None
@@ -1398,6 +1408,20 @@ class LidarOpenSpaceExplorer(Node):
         self.last_velocity = (cmd.linear.x,cmd.linear.y,cmd.angular.z)
         self.last_velocity_time = self.now_sec()
         self.cmd_pub.publish(cmd)
+        if self.cmd_is_nonzero(cmd):
+            self.exploration_complete_since = None
+            state = 'moving'
+        elif not self.navigation_fault and (self.mission_mode == 'done' or
+                (self.enabled and self.exploration_mode == 'frontier' and not self.reactive_fallback
+                 and self.frontier_exhausted and self.exploration_complete_since is not None
+                 and self.now_sec()-self.exploration_complete_since >= 2
+                 and self.scan_points() is not None and self.map_is_fresh()
+                 and self.robot_pose_in_map() is not None and self.recovery is None
+                 and not self.qr_spin_active)):
+            state = 'complete'
+        else:
+            state = 'idle'
+        self.navigation_state_pub.publish(String(data=state))
 
     def smooth_motion(self, cmd, pose, points, recovering):
         if not self.cmd_is_nonzero(cmd):
@@ -1596,6 +1620,11 @@ class LidarOpenSpaceExplorer(Node):
         return detected
 
     def gyro_callback(self, msg):
+        if not math.isfinite(msg.angular_velocity_covariance[0]) or msg.angular_velocity_covariance[0] < 0:
+            self.last_gyro_stamp = None
+            if self.qr_spin_active:
+                self.abort_qr_spin()
+            return
         stamp = Time.from_msg(msg.header.stamp)
         now = self.get_clock().now()
         if not 0 <= (now - stamp).nanoseconds * 1e-9 <= 0.25:
@@ -1699,6 +1728,7 @@ class LidarOpenSpaceExplorer(Node):
             return False
 
         self.mission_mode = 'return_home'
+        self.exploration_complete_since = None
         self.clear_current_frontier()
         self.clear_home_target()
         self.clear_target_markers()
@@ -1759,7 +1789,8 @@ class LidarOpenSpaceExplorer(Node):
         while self.home_target is not None:
             waypoint = self.active_home_waypoint()
             if waypoint is None:
-                return self.finish_return_home()
+                self.clear_home_target()
+                return cmd
 
             if not self.path_segment_safe(waypoint):
                 self.clear_home_target()
@@ -2780,13 +2811,14 @@ class LidarOpenSpaceExplorer(Node):
         candidate = self.find_frontier_target()
         self.last_frontier_plan_time = self.get_clock().now()
         if candidate is None:
-            if self.current_frontier is not None:
-                self.get_logger().info(
-                    'No new reachable frontier found; keeping current target for recovery.',
-                    throttle_duration_sec=4.0,
-                )
+            if self.frontier_exhausted:
+                if self.exploration_complete_since is None:
+                    self.exploration_complete_since = self.now_sec()
+            else:
+                self.exploration_complete_since = None
             return
 
+        self.exploration_complete_since = None
         self.stop_bug_recovery()
         self.current_frontier = candidate
         self.current_path_index = 0
@@ -3275,6 +3307,7 @@ class LidarOpenSpaceExplorer(Node):
         return self.planner_cache
 
     def find_frontier_target(self):
+        self.frontier_exhausted = False
         grid = self.latest_map
         if not self.valid_grid(grid):
             return None
@@ -3291,7 +3324,8 @@ class LidarOpenSpaceExplorer(Node):
             return None
         reachable, parent, costs = self.shortest_paths(planner, start)
         candidates = []
-        for component in self.connected_frontier_components(grid, planner):
+        components = self.connected_frontier_components(grid, planner)
+        for component in components:
             if self.frontier_is_suppressed(*self.component_center_world(grid, component)):
                 continue
             goal, _ = self.project_frontier_component_to_goal(grid, planner, component, reachable, costs, pose[:2])
@@ -3302,6 +3336,9 @@ class LidarOpenSpaceExplorer(Node):
             candidates = [(-costs[i] * grid.info.resolution, i, (), 0)
                           for i in range(len(parent)) if reachable[i] and not self.visited_cells[i]
                           and self.unvisited_goal_min_distance_m <= costs[i]*grid.info.resolution]
+        # Exhaustion is not equivalent to a failed/suppressed goal or unreachable pose.
+        self.frontier_exhausted = (not candidates and not self.suppressed_frontiers
+                                   and not any(reachable[i] for component in components for i in component))
         for score, index, cells, visible in sorted(candidates, reverse=True):
             if index == start:
                 continue

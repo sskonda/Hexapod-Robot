@@ -238,6 +238,7 @@ class LocomotionNode(Node):
         self.imu_roll_deg = 0.0
         self.imu_pitch_deg = 0.0
         self.imu_yaw_rate_rps = 0.0
+        self.imu_gyro_valid = False
         self.imu_yaw_rad = 0.0
         self.imu_yaw_valid = False
         self.imu_yaw_trusted = False
@@ -509,9 +510,13 @@ class LocomotionNode(Node):
         self.last_imu_stamp = msg.header.stamp
         self.last_imu_update_monotonic = time.monotonic()
 
-        self.imu_roll_deg = self.roll_filter.update(accel_roll, gyro_roll_rate, dt)
-        self.imu_pitch_deg = self.pitch_filter.update(accel_pitch, gyro_pitch_rate, dt)
-        self.imu_yaw_rate_rps = gyro_base[2]
+        self.imu_gyro_valid = math.isfinite(msg.angular_velocity_covariance[0]) and msg.angular_velocity_covariance[0] >= 0.0
+        if self.imu_gyro_valid:
+            self.imu_roll_deg = self.roll_filter.update(accel_roll, gyro_roll_rate, dt)
+            self.imu_pitch_deg = self.pitch_filter.update(accel_pitch, gyro_pitch_rate, dt)
+            self.imu_yaw_rate_rps = gyro_base[2]
+        else:
+            self.imu_yaw_rate_rps = 0.0
 
         orientation_covariance = msg.orientation_covariance
         orientation_available = (
@@ -598,7 +603,7 @@ class LocomotionNode(Node):
         vy = gait.odom_vy_mps if gait else 0.0
         heading_rate = gait.odom_vtheta_rps if gait else 0.0
         # Relative gyro integration avoids jumps when magnetic yaw becomes trusted.
-        if self.use_imu and self.use_imu_for_odom and self.imu_is_fresh():
+        if self.use_imu and self.use_imu_for_odom and self.imu_gyro_valid and self.imu_is_fresh():
             heading_rate = self.imu_yaw_rate_rps
         self.odom_theta_rad = normalize_angle(self.odom_theta_rad + heading_rate * dt)
 
@@ -689,11 +694,14 @@ class LocomotionNode(Node):
 
     def imu_is_fresh(self):
         return (self.last_imu_update_monotonic is not None
-                and time.monotonic() - self.last_imu_update_monotonic <= self.imu_timeout_sec)
+                and self.last_imu_stamp is not None
+                and time.monotonic() - self.last_imu_update_monotonic <= self.imu_timeout_sec
+                and 0 <= (self.get_clock().now().nanoseconds -
+                          (self.last_imu_stamp.sec * 10**9 + self.last_imu_stamp.nanosec)) * 1e-9 <= self.imu_timeout_sec)
 
     def _active_yaw_estimate(self):
         fresh = self.imu_is_fresh()
-        return (fresh and self.imu_yaw_valid and self.imu_yaw_trusted,
+        return (fresh and self.imu_gyro_valid and self.imu_yaw_valid and self.imu_yaw_trusted,
                 self.imu_yaw_rad, self.imu_yaw_rate_rps if fresh else 0.0)
 
     def _heading_reference_quaternion(self):
@@ -1073,16 +1081,28 @@ class LocomotionNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
+    import signal
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.signals import SignalHandlerOptions
+
+    stopping = False
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     node = LocomotionNode()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        while rclpy.ok() and not stopping:
+            executor.spin_once(timeout_sec=.1)
     finally:
+        executor.shutdown()
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
 
 
 if __name__ == '__main__':

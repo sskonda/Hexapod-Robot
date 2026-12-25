@@ -144,20 +144,25 @@ def test_core_real_topics_and_timeout(probe):
 
 
 def test_exploration_real_scan_and_slam(probe):
+    from std_msgs.msg import UInt8MultiArray
     with launch('hexapod_bringup', 'exploration_stack.launch.py',
                 servo_dry_run=True, launch_lidar=False, launch_camera=False,
-                launch_led_matrix=False, launch_qr_wall_marker=False,
+                launch_led_matrix=True, launch_qr_wall_marker=False,
                 enable_slam_toolbox=True, locomotion_use_imu=False,
                 explorer_mode='reactive'):
         commands = listen(probe, Twist, '/cmd_vel')
+        rgb = listen(probe, UInt8MultiArray, '/led_matrix/rgb')
         targets = listen(probe, JointState, '/servo_targets')
         maps = listen(probe, OccupancyGrid, '/map')
         scan_poses = listen(probe, PoseWithCovarianceStamped, '/pose')
         publisher = probe.create_publisher(LaserScan, '/scan', qos_profile_sensor_data)
         wait(probe, lambda: graph_has(probe, 'lidar_open_space_explorer', 'locomotion',
-                                      'servo_driver', 'slam_toolbox') and commands and targets)
+                                      'servo_driver', 'slam_toolbox','led_matrix') and commands and targets)
+        wait(probe,lambda: rgb and tuple(rgb[-1].data)==(255,255,0))
         for node_name, parameter in [('locomotion','external_heading_control'),
-                                     ('lidar_open_space_explorer','require_scan_pose_feedback')]:
+                                     ('locomotion','use_imu_for_odom'),
+                                     ('lidar_open_space_explorer','require_scan_pose_feedback'),
+                                     ('led_matrix','dry_run')]:
             params = probe.create_client(GetParameters, f'/{node_name}/get_parameters')
             wait(probe, params.service_is_ready)
             result = params.call_async(GetParameters.Request(names=[parameter]))
@@ -169,8 +174,12 @@ def test_exploration_real_scan_and_slam(probe):
              seconds=35, publish=lambda: publisher.publish(synthetic_scan(probe, room=True)))
         wait(probe, lambda: any(moving(c) for c in commands[-5:]),
              publish=lambda: publisher.publish(synthetic_scan(probe, room=True)))
+        wait(probe,lambda: rgb and rgb[-1].data[0]>0 and tuple(rgb[-1].data[1:])==(0,0),
+             publish=lambda:publisher.publish(synthetic_scan(probe)))
         wait(probe, lambda: len(commands) >= 5 and not any(moving(c) for c in commands[-5:]),
              publish=lambda: publisher.publish(synthetic_scan(probe, obstacle=True)))
+        wait(probe,lambda: rgb and tuple(rgb[-1].data)==(255,255,0),
+             publish=lambda:publisher.publish(synthetic_scan(probe, obstacle=True)))
         # Intrusion inside the modeled body latches a stop until an operator clears it.
         reset = probe.create_client(Trigger, '/lidar_open_space_explorer/reset_navigation_fault')
         wait(probe, reset.service_is_ready)
@@ -322,6 +331,21 @@ def test_bno055_on_real_ros_graph_with_uart_emulator(probe):
             assert messages[-1].angular_velocity.z == pytest.approx(math.radians(1))
             assert messages[-1].orientation.w == pytest.approx(1.)
             wait(probe, lambda: abs(odom[-1].twist.twist.angular.z - math.radians(1)) < .001)
+            # Same field magnitude, 90-degree heading jump, and unchanged gyro.
+            wait(probe, lambda: messages[-1].orientation_covariance[8] < .1)
+            registers[14:20] = struct.pack('<hhh', 0, 800, 0)
+            registers[32:40] = struct.pack('<hhhh', 11585, 0, 0, 11585)
+            wait(probe, lambda: messages[-1].orientation_covariance[8] >= .1)
+            assert abs(messages[-1].orientation.z) < .1
+            assert odom[-1].twist.twist.angular.z == pytest.approx(math.radians(1), abs=.001)
+            registers[0x35] = 0xC3  # System/mag calibrated, gyro/accel not.
+            wait(probe, lambda: messages[-1].angular_velocity_covariance[0] == -1.)
+            wait(probe, lambda: abs(odom[-1].twist.twist.angular.z) < .001)
+            registers[14:20] = struct.pack('<hhh', 800, 0, 0)
+            registers[32:40] = struct.pack('<hhhh', 16384, 0, 0, 0)
+            registers[0x35] = 0xFF
+            wait(probe, lambda: messages[-1].orientation_covariance[8] < .1)
+            wait(probe, lambda: abs(odom[-1].twist.twist.angular.z - math.radians(1)) < .001)
     finally:
         done.set()
         thread.join(2)
@@ -405,3 +429,35 @@ def test_live_qr_marker_time_and_frame_association(probe):
         point = json.loads(states[-1].data)['markers']['red']
         assert point['x'] == pytest.approx(2., abs=.05)
         assert point['y'] == pytest.approx(0., abs=.05)
+
+
+def test_navigation_led_pulse_and_state_watchdog(probe):
+    from std_msgs.msg import UInt8MultiArray
+    with launch('hexapod_interfaces','led_matrix',dry_run=True,navigation_state_topic='/explorer/navigation_state'):
+        rgb = []
+        probe.create_subscription(UInt8MultiArray,'/led_matrix/rgb',
+                                  lambda m: rgb.append((time.monotonic(),tuple(m.data))),10)
+        status = probe.create_publisher(String,'/explorer/navigation_state',10)
+        velocity = probe.create_publisher(Twist,'/cmd_vel',10)
+        def emit(state, moving=False):
+            status.publish(String(data=state))
+            cmd = Twist()
+            cmd.linear.x = .018 if moving else 0.
+            velocity.publish(cmd)
+        wait(probe,lambda: rgb and rgb[-1][1] == (255,255,0),publish=lambda:emit('idle'))
+        start = len(rgb)
+        wait(probe, lambda: len(rgb)-start >= 45, seconds=5,publish=lambda:emit('moving',True))
+        red = [(t,c[0]) for t,c in rgb[start:] if c[1:]==(0,0) and c[0]>0]
+        assert min(v for _,v in red) <= 65 and max(v for _,v in red) >= 245
+        peaks = []
+        for t,v in red:
+            if v >= 235 and (not peaks or t-peaks[-1] > .2):
+                peaks.append(t)
+        assert len(peaks) >= 2 and all(.35 <= b-a <= .65 for a,b in zip(peaks,peaks[1:]))
+        wait(probe,lambda: rgb[-1][1]==(0,255,0),publish=lambda:emit('complete'))
+        # Manual motion must override previously completed navigation.
+        wait(probe,lambda: rgb[-1][1][0]>0 and rgb[-1][1][1:]==(0,0),
+             publish=lambda:emit('complete',True))
+        wait(probe,lambda: rgb[-1][1]==(0,255,0),publish=lambda:emit('complete'))
+        # No heartbeat: even a completed mission must not display stale green forever.
+        wait(probe,lambda: rgb[-1][1]==(255,255,0),seconds=3)

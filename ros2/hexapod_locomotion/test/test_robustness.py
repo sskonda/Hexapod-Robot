@@ -880,3 +880,63 @@ def test_smoothing_does_not_keep_old_velocity_after_stop(modules):
     node.scan_callback(scan(node.ns))
     node.publish_motion(twist(-.018))
     assert node.cmd_pub.messages[-1].linear.x == pytest.approx(-.0025)
+
+
+@pytest.mark.parametrize('scenario',['complete','occupied','frontier','suppressed'])
+def test_navigation_completion_is_not_just_no_target(modules,monkeypatch,scenario):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    g = grid(40,40,.1)
+    node.tf_buffer.pose = (2.,2.,0.)
+    if scenario == 'occupied':
+        g.data = [100]*len(g.data)
+    if scenario == 'frontier':
+        for y in range(40):
+            for x in range(30,40):
+                g.data[y*40+x] = -1
+        monkeypatch.setattr(node,'project_frontier_component_to_goal',lambda *_: (None,'test'))
+    node.map_callback(g)
+    node.visited_cells = bytearray([1])*len(g.data)
+    if scenario == 'suppressed':
+        node.add_suppressed_frontier_area(2.5,2.,node.now_sec()+30,'blocked target')
+    node.scan_callback(scan(node.ns))
+    node.plan_frontier_target()
+    assert node.current_frontier is None
+    node.ns += 3*10**9
+    g.header = header(node.ns,'map')
+    node.map_callback(g)
+    node.tf_buffer.stamp = node.ns
+    node.scan_callback(scan(node.ns))
+    node.send_motion(twist())
+    assert node.navigation_state_pub.messages[-1].data == ('complete' if scenario == 'complete' else 'idle')
+    # A changed map invalidates a previous exploration-complete indication.
+    g2=grid(40,40,.1,data=list(g.data))
+    g2.data[0] = -1 if g.data[0] != -1 else 0
+    g2.header = header(node.ns,'map')
+    node.map_callback(g2)
+    node.send_motion(twist())
+    assert node.navigation_state_pub.messages[-1].data == 'idle'
+
+
+def test_navigation_led_status_motion_done_and_fault(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.send_motion(twist())
+    assert node.navigation_state_pub.messages[-1].data == 'idle'
+    node.send_motion(twist(.018))
+    assert node.navigation_state_pub.messages[-1].data == 'moving'
+    node.mission_mode='done'
+    node.send_motion(twist())
+    assert node.navigation_state_pub.messages[-1].data == 'complete'
+    node.latch_navigation_fault('test')
+    node.send_motion(twist())
+    assert node.navigation_state_pub.messages[-1].data == 'idle'
+
+
+def test_explorer_rejects_unavailable_gyro_during_spin(modules):
+    node = modules.lidar_open_space_explorer.LidarOpenSpaceExplorer()
+    node.qr_spin_active = True
+    node.mission_mode = 'qr_spin'
+    node.last_gyro_stamp = Time(node.ns)
+    msg = imu(stamp=node.ns,gyro=.03)
+    msg.angular_velocity_covariance[0] = -1.
+    node.gyro_callback(msg)
+    assert not node.gyro_is_fresh() and not node.qr_spin_active

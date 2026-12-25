@@ -66,7 +66,7 @@ def geometry(name):
     return free, centers, center('S'), center('E')
 
 
-def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=False, home=False, disturbance=None, dt=DT):
+def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=False, home=False, disturbance=None, dt=DT, until_complete=False):
     free, centers, start, exit_xy = geometry(name)
     h, w = free.shape
     observed = np.where(free, 0, 100).astype(np.int8) if known else np.full(free.shape, -1, np.int8)
@@ -102,6 +102,8 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
     marker = probe.create_publisher(String, '/qr_code/marker_state',
                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     commands = []
+    nav_states = []
+    probe.create_subscription(String, '/explorer/navigation_state', lambda m: nav_states.append(m.data), 10)
     probe.create_subscription(Twist, 'cmd_vel', commands.append, 10)
     laser_tf = TransformStamped()
     laser_tf.header.frame_id, laser_tf.child_frame_id = 'base_link', 'laser'
@@ -230,7 +232,7 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
             max_yaw_error = max(max_yaw_error,abs(math.atan2(math.sin(yaw-heading),math.cos(yaw-heading))))
             traveled += math.hypot(actual_x,actual_y)
             stopped = stopped + 1 if abs(dx)+abs(dy)+abs(command.angular.z) < 1e-7 else 0
-            if stopped >= math.ceil(30/dt) or (not home and exit_time is not None and
+            if stopped >= math.ceil(30/dt) or (until_complete and nav_states and nav_states[-1]=='complete') or (not until_complete and not home and exit_time is not None and
                                  (len(visited) == len(centers) or name == 'blocked_branch')):
                 break
         return {'case': name, 'known': known, 'heading': heading, 'noise': noise, 'home': home,
@@ -241,7 +243,8 @@ def simulate(name, known=False, overrides=None, limit=LIMIT, heading=0., noise=F
                 'elapsed_s': step*dt, 'stopped_ticks': stopped, 'final_xy': pos.round(2).tolist(), 'exit_distance_m': round(float(np.linalg.norm(pos-exit_xy)),3),
                 'recovery_attempts': attempts,'fault':explorer.navigation_fault,
                 'yaw_error_deg':round(math.degrees(max_yaw_error),2), 'jam_released':released,
-                'stops_before_exit':stop_starts,'max_command_accel_mps2':round(max_accel,4)}
+                'stops_before_exit':stop_starts,'max_command_accel_mps2':round(max_accel,4),
+                'navigation_state':nav_states[-1] if nav_states else None}
     finally:
         explorer.destroy_node()
         probe.destroy_node()
@@ -332,6 +335,12 @@ def test_continuous_navigation_at_control_rate(name,limit):
     assert result['reached_exit'] and not result['fault'], result
     assert result['stops_before_exit'] == 0, result
     assert result['max_command_accel_mps2'] <= .0251, result
+
+
+def test_actual_explorer_mapping_completion_state():
+    result = checked(simulate('straight',limit=1200,until_complete=True))
+    assert result['reached_exit'] and result['observed_free_pct'] == 100., result
+    assert result['navigation_state'] == 'complete', result
 
 
 if __name__ == '__main__':

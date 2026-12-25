@@ -1,11 +1,13 @@
-"""Set the onboard LED matrix to a solid color with optional QR trigger."""
+"""Display navigation state or legacy solid/QR-triggered colors."""
 
+import math
 import re
 
+from geometry_msgs.msg import Twist
 from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from std_msgs.msg import String, UInt8MultiArray
 
 from .led import LedController
 
@@ -80,6 +82,8 @@ class LedMatrixNode(Node):
         stringish_parameter_descriptor = ParameterDescriptor(dynamic_typing=True)
 
         self.declare_parameter('color', 'cyan')
+        self.declare_parameter('navigation_state_topic', '')
+        self.declare_parameter('cmd_vel_topic', 'cmd_vel')
         self.declare_parameter('qr_trigger_text_topic', '')
         self.declare_parameter('qr_trigger_text', 'blue')
         self.declare_parameter('qr_trigger_color', 'cyan')
@@ -160,6 +164,19 @@ class LedMatrixNode(Node):
         self.qr_trigger_active = False
         self.last_qr_trigger_seen_sec = None
         self._reported_status = False
+        navigation_topic = str(self.get_parameter('navigation_state_topic').value).strip()
+        self.navigation_enabled = bool(navigation_topic)
+        self.navigation_state = 'idle'
+        self.navigation_stamp = self.motion_stamp = self.pulse_start = None
+        self.display_state = None
+        self.last_rgb_publish = None
+        self.motion_active = False
+        if self.navigation_enabled:
+            self.color = list(NAMED_COLORS['yellow'])
+            self.rgb_pub = self.create_publisher(UInt8MultiArray, '~/rgb', 10)
+            self.create_subscription(String, navigation_topic, self.navigation_callback, 10)
+            self.create_subscription(Twist, str(self.get_parameter('cmd_vel_topic').value), self.motion_callback, 10)
+            self.navigation_timer = self.create_timer(.025, self.navigation_tick)
 
         if not self.dry_run:
             self.led = LedController(
@@ -177,6 +194,8 @@ class LedMatrixNode(Node):
             )
 
         self._apply_color()
+        if self.navigation_enabled:
+            self.rgb_pub.publish(UInt8MultiArray(data=self.color))
         if self.arm_command_topic:
             self.arm_command_pub = self.create_publisher(
                 String,
@@ -245,10 +264,8 @@ class LedMatrixNode(Node):
 
         self.qr_trigger_active = True
         self.publish_arm_command(self.arm_command_on_value)
-        self.set_color(
-            self.qr_trigger_color,
-            f'QR text "{self.qr_trigger_text}"',
-        )
+        if not self.navigation_enabled:
+            self.set_color(self.qr_trigger_color, f'QR text "{self.qr_trigger_text}"')
 
     def check_qr_trigger_timeout(self):
         if (
@@ -265,7 +282,44 @@ class LedMatrixNode(Node):
         self.qr_trigger_active = False
         self.last_qr_trigger_seen_sec = None
         self.publish_arm_command(self.arm_command_off_value)
-        self.set_color(self.inactive_color, reason)
+        if not self.navigation_enabled:
+            self.set_color(self.inactive_color, reason)
+
+    def navigation_callback(self, msg):
+        self.navigation_state = msg.data if msg.data in ('idle','moving','complete') else 'idle'
+        self.navigation_stamp = self.now_sec()
+
+    def motion_callback(self, msg):
+        values = (msg.linear.x,msg.linear.y,msg.angular.z)
+        self.motion_active = all(math.isfinite(v) for v in values) and any(abs(v)>1e-6 for v in values)
+        self.motion_stamp = self.now_sec()
+
+    def navigation_tick(self):
+        now = self.now_sec()
+        state = self.navigation_state if self.navigation_stamp is not None and 0 <= now-self.navigation_stamp <= 1 else 'idle'
+        if self.motion_stamp is not None and 0 <= now-self.motion_stamp <= .5:
+            if self.motion_active:
+                state = 'moving'
+            elif state == 'moving':
+                state = 'idle'
+        elif state == 'moving':
+            state = 'idle'
+        if state != self.display_state:
+            self.display_state = state
+            self.pulse_start = now
+            self._reported_status = False
+        if state == 'moving':
+            phase = ((now-self.pulse_start) % .5)/.5
+            color = [round(255*(.2+.8*abs(2*phase-1))),0,0]
+        else:
+            color = NAMED_COLORS['green' if state == 'complete' else 'yellow']
+        changed = color != self.color or not self._reported_status
+        if changed:
+            self.color = list(color)
+            self._apply_color(source=state)
+        if changed or self.last_rgb_publish is None or now-self.last_rgb_publish >= .5:
+            self.rgb_pub.publish(UInt8MultiArray(data=self.color))
+            self.last_rgb_publish = now
 
     def publish_arm_command(self, value):
         if self.arm_command_pub is None:
@@ -311,12 +365,13 @@ class LedMatrixNode(Node):
 
 def main(args=None):
     rclpy.init(args=args)
-    node = LedMatrixNode()
+    node = None
     try:
+        node = LedMatrixNode()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()

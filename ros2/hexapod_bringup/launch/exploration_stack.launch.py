@@ -305,8 +305,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'locomotion_use_imu_for_odom',
-            default_value='false',
-            description='Pass through to pose_stack.launch.py.',
+            default_value='true',
+            description='Use calibrated, fresh gyro rate for relative yaw odometry when the IMU is enabled.',
         ),
         DeclareLaunchArgument(
             'locomotion_debug_logging',
@@ -414,7 +414,7 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'launch_led_matrix',
             default_value='true',
-            description='Launch the QR-triggered LED matrix node.',
+            description='Launch the navigation-status LED matrix node.',
         ),
         DeclareLaunchArgument(
             'led_matrix_color',
@@ -963,6 +963,8 @@ def generate_launch_description():
             condition=IfCondition(launch_led_matrix),
             parameters=[{
                 'color': ParameterValue(led_matrix_color, value_type=str),
+                'navigation_state_topic': '/explorer/navigation_state',
+                'dry_run': ParameterValue(servo_dry_run, value_type=bool),
                 'brightness_percent': ParameterValue(
                     led_matrix_brightness_percent,
                     value_type=float,

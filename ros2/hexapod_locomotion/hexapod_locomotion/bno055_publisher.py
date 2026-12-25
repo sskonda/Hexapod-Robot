@@ -31,6 +31,7 @@ from .yaw_control import (
     fused_yaw_untrusted_reason,
     normalize_angle,
     quaternion_from_euler,
+    quaternion_multiply,
     quaternion_normalize,
     resolve_parameter_value,
     vector_norm,
@@ -144,6 +145,8 @@ def tilt_compensated_yaw_from_mag(accel_m_s2, magnetic_field_t):
         + my * cos_roll
         - mz * sin_roll * cos_pitch
     )
+    if math.hypot(mag_x, mag_y) < 1e-6:
+        return None  # No useful horizontal magnetic heading.
     yaw_rad = normalize_angle(math.atan2(-mag_y, mag_x))
     return yaw_rad
 
@@ -640,7 +643,7 @@ class BNO055Publisher(Node):
         self.last_warning_text = ''
         self.last_measurement_monotonic = None
         self.last_startup_status_log_monotonic = 0.0
-        self.last_calibration_read_monotonic = 0.0
+        self.last_calibration_read_monotonic = -math.inf
         self.last_calibration_status = (0, 0, 0, 0)
         self.last_yaw_mode_key = None
         self.last_yaw_source = 'startup'
@@ -650,6 +653,7 @@ class BNO055Publisher(Node):
         self.last_yaw_trusted = False
         self.last_orientation_published = False
         self.fused_yaw_reference_locked = False
+        self.fused_reference = None
         self.last_mag_norm_t = math.nan
         self.reference_mag_norm_t = None
         self.last_mag_norm_error_ratio = 0.0
@@ -990,6 +994,12 @@ class BNO055Publisher(Node):
             self.linear_acceleration_covariance,
         )
 
+        # Calibration is independent of magnetometer trust; preserve raw diagnostics.
+        gyro_available = (calibration[1] >= self.min_gyro_calibration_for_fused_yaw
+                          and self.mode_name not in {'CONFIG_MODE', 'ACCONLY_MODE', 'MAGONLY_MODE', 'ACCMAG_MODE', 'COMPASS_MODE', 'M4G_MODE'})
+        if not gyro_available:
+            imu_msg.angular_velocity_covariance[0] = -1.0
+
         yaw_healthy = yaw_calibration_is_healthy(
             calibration,
             reference_locked=self.fused_yaw_reference_locked,
@@ -1033,8 +1043,6 @@ class BNO055Publisher(Node):
             yaw_is_absolute = self.mode_name in {'NDOF_MODE', 'NDOF_FMC_OFF_MODE', 'COMPASS_MODE'}
             yaw_trusted = yaw_is_absolute
             yaw_covariance = self.absolute_yaw_covariance if yaw_trusted else self.relative_yaw_covariance
-            if self.use_fused_orientation:
-                self.fused_yaw_reference_locked = True
 
         if startup_ready and not self.startup_settle_logged:
             if self.show_imu_data:
@@ -1057,6 +1065,33 @@ class BNO055Publisher(Node):
                 self._warn_throttled('BNO055 fused quaternion is unavailable or invalid.')
             else:
                 orientation_quaternion = quaternion_normalize(fused_quaternion)
+                # Compare the fused orientation with gyro propagation from the last
+                # accepted state. A norm-only magnetic test misses rotated fields.
+                if self.fused_reference is not None:
+                    rate = vector_norm(gyro)
+                    half_angle = rate * dt / 2.0
+                    delta = (*(v * math.sin(half_angle) / rate for v in gyro), math.cos(half_angle)) if rate > 1e-9 else (0., 0., 0., 1.)
+                    if gyro_available:
+                        self.fused_reference = quaternion_normalize(quaternion_multiply(self.fused_reference, delta))
+                    dot = abs(sum(a*b for a, b in zip(orientation_quaternion, self.fused_reference)))
+                    self.last_mag_innovation_rad = 2.0 * math.acos(min(1.0, dot))
+                    if self.last_mag_innovation_rad > self.mag_yaw_jump_reject_rad:
+                        yaw_trusted, yaw_reason = False, 'innovation_jump'
+                if self.reference_mag_norm_t is not None:
+                    self.last_mag_norm_error_ratio = abs(self.last_mag_norm_t / self.reference_mag_norm_t - 1.0)
+                    if self.last_mag_norm_error_ratio > self.mag_norm_tolerance_ratio:
+                        yaw_trusted, yaw_reason = False, 'field_norm'
+                if self.last_accel_error_m_s2 > self.accel_heading_tolerance_m_s2:
+                    yaw_trusted, yaw_reason = False, 'dynamic_accel'
+                if yaw_trusted and gyro_available:
+                    self.fused_reference = orientation_quaternion
+                    self.fused_yaw_reference_locked = True
+                    self._update_reference_mag_norm(self.last_mag_norm_t)
+                else:
+                    yaw_is_absolute = yaw_trusted = False
+                    yaw_covariance = self.relative_yaw_covariance
+                    if self.fused_reference is not None:
+                        orientation_quaternion = self.fused_reference
                 imu_msg.orientation.x = float(orientation_quaternion[0])
                 imu_msg.orientation.y = float(orientation_quaternion[1])
                 imu_msg.orientation.z = float(orientation_quaternion[2])
@@ -1067,8 +1102,10 @@ class BNO055Publisher(Node):
                     yaw_covariance,
                 )
                 self.last_orientation_published = True
+        elif not gyro_available:
+            imu_msg.orientation_covariance[0] = -1.0
+            yaw_source, yaw_reason = 'unavailable', 'gyro_uncalibrated'
         else:
-            filtered_yaw_rad = self.yaw_filter.peek_prediction(gyro[2], dt, measured_yaw_rad)
             yaw_source = 'gyro_only'
             yaw_reason = 'startup_settle' if not startup_ready else 'mag_unavailable'
             yaw_is_absolute = False
@@ -1090,6 +1127,8 @@ class BNO055Publisher(Node):
                 )
                 self.last_mag_innovation_rad = mag_innovation_rad
                 if mag_accepted:
+                    if self.reference_mag_norm_t is None:
+                        self.yaw_filter.reset()
                     filtered_yaw_rad = self.yaw_filter.update(
                         measured_yaw_rad,
                         gyro[2],
@@ -1103,7 +1142,7 @@ class BNO055Publisher(Node):
                     yaw_covariance = self.absolute_yaw_covariance
 
             if not yaw_trusted:
-                filtered_yaw_rad = self.yaw_filter.predict(gyro[2], dt, measured_yaw_rad)
+                filtered_yaw_rad = self.yaw_filter.predict(gyro[2], dt)
 
             roll_pitch = roll_pitch_from_accel(accel)
             if roll_pitch is None:
@@ -1192,7 +1231,8 @@ class BNO055Publisher(Node):
         gyro_yaw_rate_rad_s,
         dt,
     ):
-        if calibration[3] < self.min_mag_calibration_for_yaw:
+        if (calibration[3] < self.min_mag_calibration_for_yaw
+                or calibration[2] < self.min_accel_calibration_for_fused_yaw):
             return False, 'low_calibration', 0.0
 
         accel_error_m_s2 = abs(vector_norm(accel) - STANDARD_GRAVITY_M_S2)
@@ -1218,7 +1258,7 @@ class BNO055Publisher(Node):
             )
         )
         if (
-            self.yaw_filter.initialized
+            self.reference_mag_norm_t is not None
             and abs(innovation_rad) > self.mag_yaw_jump_reject_rad
         ):
             return False, 'innovation_jump', innovation_rad
