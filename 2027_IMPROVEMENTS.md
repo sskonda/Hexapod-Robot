@@ -55,6 +55,40 @@ Seven live tests cover locomotion command/odometry, malformed commands and timeo
 
 These tests exercise ROS 2 integration, not Gazebo contact dynamics or real motors, wiring, LiDAR, camera and IMU. Treat the branch as a verified software baseline, not a certified or guaranteed physical safety system.
 
+### Closed-loop maze navigation (ROS 2 Jazzy)
+
+The earlier live suite exercised individual interfaces, not complete maze traversal. This follow-up runs the production explorer in a real local ROS 2 graph, with actual DDS LaserScan, OccupancyGrid, TF and Twist messages. A deterministic planar simulator computes ground-truth ray hits, updates an initially unknown grid from visible cells, and integrates the resulting Twist into the next pose. It advances the ROS clock and calls one control tick per simulated second; the earlier live suite validates the real timer/launch path. The simulator uses ideal odometry, not a SLAM estimator or a leg contact model. Grid resolution is 0.10 m, standard corridor width 1.50 m, ray range 4 m, and normal command limits are 0.018 m/s longitudinal and 0.012 m/s lateral. Exit success means coming within 0.40 m of the independently specified exit center; the exploration node is **not** told that coordinate.
+
+On the previous revision (`e6e2d9e`), default launch-like settings reached only 2 of 7 connected test exits (straight and four-way) within 1,600 simulated seconds, and the four-way maze did not visit every branch. The corner and complex branch tests deadlocked, even though paths existed. The fixes are small:
+
+- Progress detection now requires 0.03 m in 20 s instead of 0.08 m in 5 s (the latter demands 0.016 m/s, which exceeds the minimum and lateral walking speeds). A blocked scan can time out and replan.
+- Reverse crab walking is enabled by default with the existing full-direction LiDAR guard; when reverse is explicitly disabled, a rear waypoint is no longer skipped and the robot turns toward it. Reactive wandering is opt-in in frontier mode, so it cannot indefinitely override an exhausted or blocked plan.
+- Path suppression is applied to failed targets rather than blocking the common corridor of unrelated routes. Optional path-overlap memory expires and is restricted to nearby endpoints; it is disabled by default.
+- Dijkstra's path begins at the start cell center, and a corner waypoint is only skipped within tolerance if the next segment is also safe from the **actual** robot pose. This fixed a repeated plan/clear loop in the multi-branch maze; the same check is used for return-home.
+
+| Initially unknown maze | Exit reached | Time to exit (sim s) | Free space observed | Minimum wall clearance (m) |
+|---|---:|---:|---:|---:|
+| Straight | Yes | 184 | 100% | 0.639 |
+| 90° corner | Yes | 405 | 100% | 0.453 |
+| U-shaped return | Yes | 571 | 100% | 0.461 |
+| T-junction with dead ends | Yes | 305 | 100% | 0.485 |
+| Four-way junction | Yes | 329 | 100% | 0.505 |
+| Closed loop | Yes | 405 | 100% | 0.453 |
+| Complex multi-branch | Yes | 620 | 100% | 0.452 |
+| Loop, active route blocked after 60 s | Yes | 600 | 100% | 0.448 |
+
+All eight reachable cases passed the exit and map-coverage criteria; the complex maze visited all 13 corridor-tile centers after 2,079 simulated seconds. Total travel for the complex maze was 31.07 m; time-to-exit is not a shortest-path guarantee because an unknown maze must be explored. With a 90° initial heading, 12 mm Gaussian scan noise and five invalid beams per 180-beam scan, T-junction, loop and diagonal corridor all reached the exit and observed 100% of free cells. A disconnected exit and a 0.80 m corridor did not reach the exit; both returned zero Twist for the final 30 ticks. The narrow corridor is expected to be rejected by the 0.30 m modeled robot radius and 0.10 m safety margin (actual required width depends on map resolution, swept footprint, and localization uncertainty). The four known-map marker-goal tests separately verified arrival and stop at a 0.79–0.81 m standoff for corner, U-shaped and loop maps; the disconnected marker was rejected without motion. These inject the marker and initiate the existing return-home state; they do not test QR discovery in these simulated mazes. Exploration without a recognized target can continue after passing an exit.
+
+Reproduce using a sourced ROS 2 Jazzy workspace with NumPy and pytest:
+
+```bash
+ROS_DOMAIN_ID=192 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST RUN_HEXAPOD_MAZE_TESTS=1 \
+  PYTHONPATH=ros2/hexapod_locomotion PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  python3 -m pytest -q -s ros2/hexapod_locomotion/test/test_ros2_mazes.py
+```
+
+All 17 maze regressions passed in 97.65 seconds of wall time. All five packages rebuilt, all eight project launch descriptions parsed, and the existing 68 mocked/unit tests and seven live ROS 2 integration tests passed again (25.81 s for the live suite). These are finite, repeatable cases, not a proof of solving arbitrary mazes. Actual SLAM loop closure, unreliable scans, changing map origin, foot slip, terrain, hardware stopping distance and nonplanar geometry need further validation. Frontier exploration is motivated by [Yamauchi's 1997 study](https://ieeexplore.ieee.org/document/613851); [Nav2 footprint and inflation guidance](https://docs.nav2.org/jazzy/configuration_and_development/configuration_guide/core_servers/costmap_2d/costmap_plugins/inflation/) supports conservatively rejecting a corridor based on footprint clearance.
+
 ## First hardware validation
 
 1. Build using the robot's ROS 2 distribution and run `ros2 launch hexapod_bringup exploration_stack.launch.py servo_dry_run:=true`. Check TF trees, scan timestamps, command/odometry topics and target positions before enabling motion.

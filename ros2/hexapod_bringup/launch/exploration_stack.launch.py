@@ -498,7 +498,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_reactive_fallback',
-            default_value='true',
+            default_value='false',
             description='Fall back to scan-reactive motion when no usable frontier target is available.',
         ),
         DeclareLaunchArgument(
@@ -588,7 +588,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_reverse_allowed',
-            default_value='false',
+            default_value='true',
             description='Allow the explorer to command negative linear.x.',
         ),
         DeclareLaunchArgument(
@@ -723,17 +723,17 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'explorer_frontier_progress_timeout_sec',
-            default_value='5.0',
+            default_value='20.0',
             description='Seconds without getting closer to a waypoint before Bug recovery or suppression.',
         ),
         DeclareLaunchArgument(
             'explorer_frontier_progress_epsilon_m',
-            default_value='0.08',
+            default_value='0.03',
             description='Minimum distance improvement that counts as progress toward a waypoint.',
         ),
         DeclareLaunchArgument(
             'explorer_recent_path_memory_size',
-            default_value='2',
+            default_value='0',
             description='How many recently completed or failed frontier paths to avoid repeating.',
         ),
         DeclareLaunchArgument(

@@ -133,7 +133,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('enabled', True)
         self.declare_parameter('exploration_mode', 'frontier')
         self.declare_parameter('search_strategy', 'dijkstra')
-        self.declare_parameter('reactive_fallback', True)
+        self.declare_parameter('reactive_fallback', False)
         self.declare_parameter('use_tf_for_scan_frame', True)
         self.declare_parameter('scan_yaw_offset_deg', 0.0)
 
@@ -169,7 +169,7 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('forward_bias_weight', 0.45)
         self.declare_parameter('distance_weight', 1.0)
         self.declare_parameter('clearance_angle_weight', 1.4)
-        self.declare_parameter('reverse_allowed', False)
+        self.declare_parameter('reverse_allowed', True)
         self.declare_parameter('frontier_replan_period_sec', 5.0)
         self.declare_parameter('frontier_goal_tolerance_m', 0.18)
         self.declare_parameter('frontier_waypoint_spacing_m', 0.25)
@@ -193,13 +193,13 @@ class LidarOpenSpaceExplorer(Node):
         self.declare_parameter('unvisited_goal_max_distance_m', 3.0)
         self.declare_parameter('unvisited_goal_tolerance_m', 0.18)
         self.declare_parameter('suppress_only_after_motion_failure', True)
-        self.declare_parameter('frontier_failure_memory_enabled', False)
-        self.declare_parameter('frontier_suppression_duration_sec', 45.0)
+        self.declare_parameter('frontier_failure_memory_enabled', True)
+        self.declare_parameter('frontier_suppression_duration_sec', 5.0)
         self.declare_parameter('frontier_suppression_radius_m', 0.45)
         self.declare_parameter('frontier_blocked_clearance_margin_m', 0.05)
-        self.declare_parameter('frontier_progress_timeout_sec', 10.0)
-        self.declare_parameter('frontier_progress_epsilon_m', 0.08)
-        self.declare_parameter('recent_path_memory_size', 2)
+        self.declare_parameter('frontier_progress_timeout_sec', 20.0)
+        self.declare_parameter('frontier_progress_epsilon_m', 0.03)
+        self.declare_parameter('recent_path_memory_size', 0)
         self.declare_parameter('recent_path_overlap_fraction', 0.6)
         self.declare_parameter('recent_path_point_tolerance_m', 0.18)
         self.declare_parameter('publish_target_markers', True)
@@ -1138,7 +1138,7 @@ class LidarOpenSpaceExplorer(Node):
                 self.publish_motion(frontier_cmd)
                 return
             self.get_logger().info(
-                'No map target; using simple LiDAR heading.',
+                'No map target; waiting or using explicitly enabled reactive fallback.',
                 throttle_duration_sec=4.0,
             )
             if self.should_start_qr_spin_maneuver() and self.start_qr_spin_maneuver():
@@ -1484,11 +1484,17 @@ class LidarOpenSpaceExplorer(Node):
 
             body_x, body_y = body_vector
             distance_m = math.hypot(body_x, body_y)
-            if distance_m < self.mission_home_goal_tolerance_m:
+            next_index = self.home_path_index + 1
+            path = self.home_target.path
+            if (distance_m < self.mission_home_goal_tolerance_m
+                    and (next_index == len(path) or self.path_segment_safe(path[next_index]))):
                 if self.advance_home_waypoint():
                     continue
                 return self.finish_return_home()
 
+            if distance_m < 1e-6:
+                self.clear_home_target()
+                return cmd
             body_angle = math.atan2(body_y, body_x)
             scan_clearance = self.min_scan_range_near_body_angle(
                 body_angle,
@@ -1514,6 +1520,8 @@ class LidarOpenSpaceExplorer(Node):
                 )
                 if not self.reverse_allowed and cmd.linear.x < 0.0:
                     cmd.linear.x = 0.0
+                    if abs(cmd.linear.y) < max(0.004, self.min_speed_mps * 0.5):
+                        return self.turn_toward_target_command(body_angle)
                 cmd.angular.z = 0.0
             else:
                 cmd.linear.x = speed * max(0.0, math.cos(body_angle))
@@ -1711,7 +1719,7 @@ class LidarOpenSpaceExplorer(Node):
 
         if self.current_frontier is None:
             self.get_logger().info(
-                'No map target found. Using scan-reactive fallback.',
+                'No reachable map target found.',
                 throttle_duration_sec=4.0,
             )
             self.publish_suppressed_markers()
@@ -1735,7 +1743,10 @@ class LidarOpenSpaceExplorer(Node):
 
             body_x, body_y = body_vector
             distance_m = math.hypot(body_x, body_y)
-            if distance_m < self.active_target_goal_tolerance():
+            next_index = self.current_path_index + 1
+            path = self.current_frontier.path
+            if (distance_m < self.active_target_goal_tolerance()
+                    and (next_index == len(path) or self.path_segment_safe(path[next_index]))):
                 if self.advance_frontier_waypoint():
                     continue
                 self.get_logger().info(
@@ -1746,6 +1757,9 @@ class LidarOpenSpaceExplorer(Node):
                 self.publish_suppressed_markers()
                 return cmd
 
+            if distance_m < 1e-6:
+                self.clear_current_frontier()
+                return cmd
             body_angle = math.atan2(body_y, body_x)
             if (
                 not self.crab_motion
@@ -1763,6 +1777,8 @@ class LidarOpenSpaceExplorer(Node):
                     'Map target direction is blocked by scan; using simple LiDAR heading.',
                     throttle_duration_sec=2.0,
                 )
+                if self.frontier_progress_timed_out(distance_m):
+                    self.suppress_current_frontier('no_progress')
                 return None
 
             if self.bug_active:
@@ -1805,8 +1821,6 @@ class LidarOpenSpaceExplorer(Node):
                 if not self.reverse_allowed and cmd.linear.x < 0.0:
                     cmd.linear.x = 0.0
                     if abs(cmd.linear.y) < max(0.004, self.min_speed_mps * 0.5):
-                        if self.advance_frontier_waypoint():
-                            continue
                         return self.turn_toward_target_command(body_angle)
             else:
                 cmd.linear.x = speed * max(0.0, math.cos(body_angle))
@@ -2848,6 +2862,9 @@ class LidarOpenSpaceExplorer(Node):
             return False
 
         for recent in self.recent_frontier_paths:
+            if (self.now_sec() - recent.recorded_at_sec >= self.frontier_suppression_duration_sec
+                    or math.dist(path[-1], recent.path[-1]) > self.frontier_suppression_radius_m):
+                continue
             overlap = self.path_overlap_fraction(path, recent.path)
             if overlap >= self.recent_path_overlap_fraction:
                 self.get_logger().info(
@@ -2995,7 +3012,7 @@ class LidarOpenSpaceExplorer(Node):
             if math.dist(world, pose[:2]) <= self.frontier_goal_tolerance_m:
                 continue
             path = self.reconstruct_world_path(grid, parent, start, index)
-            if not path or self.frontier_is_suppressed(*world) or self.frontier_path_is_suppressed(path) or self.frontier_path_recently_tried(path):
+            if not path or self.frontier_is_suppressed(*world) or self.frontier_path_recently_tried(path):
                 continue
             return FrontierTarget(*world, x, y, sum(reachable), path,
                 target_reason='frontier' if cells else 'unvisited_seen_free',
@@ -3359,8 +3376,9 @@ class LidarOpenSpaceExplorer(Node):
             return ()
         indices.reverse()
         # Retain every corner; straight runs are sampled at the configured spacing.
-        waypoints, last, direction = [], start_index, None
         width = grid.info.width
+        waypoints = [self.grid_to_world(grid, start_index % width, start_index // width)]
+        last, direction = start_index, None
         for index in indices:
             delta = index % width - last % width, index // width - last // width
             if direction is not None and delta != direction:
